@@ -1,0 +1,7 @@
+[package]
+name = "dl-vpk"
+description = "Reader for Valve VPK (v1/v2) archives, as used by Deadlock"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]

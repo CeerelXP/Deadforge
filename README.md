@@ -1,0 +1,120 @@
+<p align="center">
+  <img src="src-tauri/icons/128x128@2x.png" width="128" alt="Deadforge logo" />
+</p>
+
+<h1 align="center">Deadforge</h1>
+
+<p align="center">
+  <b>An all-in-one modding tool for Deadlock.</b><br />
+  Browse, preview, recolor, swap, extract and pack Deadlock mods, without touching a command line.
+</p>
+
+<p align="center">
+  <a href="https://github.com/CeerelXP/Deadforge/releases/latest"><b>Download</b></a> ·
+  <a href="https://ko-fi.com/ceerel"><b>Support on Ko-fi</b></a>
+</p>
+
+---
+
+## Download and install
+
+1. Go to [Releases](https://github.com/CeerelXP/Deadforge/releases/latest) and download **Deadforge Setup.exe**.
+2. Run it. It installs for your Windows user and adds Start menu and desktop shortcuts.
+3. Windows may show **"Windows protected your PC"** because the installer isn't code-signed. Click **More info**, then **Run anyway**.
+
+Windows 10 or 11, 64-bit. You need Deadlock installed through Steam for the game-file features.
+
+## What it can do
+
+### VPK Browser
+- Open any mod's `pakNN_dir.vpk` (or the game's own `pak01_dir.vpk`) and look through every file.
+- **List or grid view.** In the grid, textures and materials show as thumbnails.
+- **Inline previews:** 3D models with their materials, full-size textures, and sounds you can play.
+- **Overview** of what a mod contains: file types by size, biggest folders and files.
+- Search every path, filter by file type, and extract any files to a folder.
+- **Show game files too**, so you can replace things your mod doesn't include yet.
+- Reloads by itself when the VPK changes on disk, for example after a Blender build.
+
+### 3D model viewer
+- A lit, textured 3D view of any model, with every animation it has (play, scrub, speed, loop).
+- A materials panel with shaders, flags and every texture slot.
+- **Replace a model** with one from another VPK or a compiled `.vmdl_c`. Its meshes, materials and textures come along.
+
+### Textures and materials
+- **Replace an image** in a material or texture with your own PNG. It's resized and encoded for you.
+- Add transparency from a PNG's alpha.
+
+### Voicelines
+- Listen to every voice line, filtered by hero, kind, topic, length or text.
+- **Replace** lines with your own audio, or **mute** them.
+- Drop several files on a group to spread them across its lines.
+- **My sounds:** a personal sound library with folders, multi-select and drag and drop.
+
+### Recolor (ability effects)
+- Pick a hero and an ability effect, and see it play live with a before and after preview.
+- Change its colors with a color wheel, hex codes or presets, including its child effects.
+- **Hide in game:** make an effect invisible without deleting the file.
+
+### Animations
+- See which animation plays when, and swap clips between them.
+
+### Icons and HUD
+- Change hero portraits, cards, minimap icons, HUD and item images. Your image is resized to fit automatically.
+
+### Extractor
+- Get game models out as **`.glb`** (mesh, skeleton and textures, opens in Blender) or as the raw game files.
+- Browse by **Heroes** (with portraits), Abilities, Weapons, NPCs, Items, Props or World.
+- A **live 3D preview** of every model, with its triangle, bone, material and animation counts, texture thumbnails and animation names.
+- Build an extract list and extract everything in one go.
+
+### Mod Library
+- Every mod in your `addons` folder, with your own names, thumbnails, authors and licenses.
+- Turn mods on and off with one switch.
+- **Export** any mod as a `.zip` that works with **Deadlock Mod Manager** (Add Local Mod).
+
+### Saving, testing and sharing
+- Every change is held until you press **Save**. **Ctrl+Z** undoes edits.
+- **Test in game:** packs your mod into the game's `addons` folder and starts Deadlock.
+- **Export for Mod Manager:** a `.zip` with your mod's VPK inside, ready for Deadlock Mod Manager, GameBanana or a friend.
+
+### Look and feel
+- Several themes, compact or comfortable spacing, and smooth animations.
+- A **Reduce motion** setting, which Windows' own motion setting also triggers.
+- Adapts to small windows: the sidebar folds to icons.
+
+## Safety
+
+- Deadforge only writes into the game's `addons` folder when you press **Test in game**. Everything else stays inside Deadforge until you save or export.
+- The app loads nothing from the internet. Its only outside link is the Ko-fi button.
+- Animation edits keep the game's camera positions as they are, so nothing gives an unfair advantage.
+
+## Support
+
+Deadforge is free. If it saved you time, you can help pay for my guitar:
+
+<p align="center">
+  <a href="https://ko-fi.com/ceerel"><b>ko-fi.com/ceerel</b></a>
+</p>
+
+## Build from source
+
+Prerequisites: Rust (stable, 1.98 or newer), Node 20+, pnpm, WebView2, and the Visual Studio C++ Build Tools.
+
+```
+pnpm install
+pnpm tauri dev      # run in development
+pnpm tauri build    # makes the installer in src-tauri/target/release/bundle/nsis
+```
+
+Project layout:
+- `crates/`: file-format libraries, one crate per format (VPK, textures and models, particles, voice, audio).
+- `src-tauri/`: the desktop app's backend.
+- `src/`: the user interface (React).
+
+Format references: ValveResourceFormat (MIT) and vpkmerge (MIT).
+
+## Credits
+
+Made by **[CeerelXP](https://github.com/CeerelXP)** (ceerel).
+
+Deadforge isn't affiliated with or endorsed by Valve. Deadlock and its assets belong to Valve Corporation.

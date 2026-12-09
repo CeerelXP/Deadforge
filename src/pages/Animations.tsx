@@ -1,0 +1,359 @@
+import { useEffect, useMemo, useState } from "react";
+import { invoke, useExternalEdits } from "../lib/edits";
+import { heroLabel, useHeroNames } from "../lib/heroes";
+import { Eye, Repeat, RotateCcw, Shuffle, Undo2 } from "lucide-react";
+import GameTest from "../components/GameTest";
+
+type AnimHero = { variation: string; skeleton: string; model: string | null; in_mod: boolean };
+type GraphRow = { path: string; name: string; edited: number };
+type Slot = { index: number; clip: string; used_by: string[]; looping: boolean };
+type GraphView = { info: { variation: string; skeleton: string; slots: Slot[] }; swaps: Record<string, string>; loops?: Record<string, boolean> };
+type Clip = { clip: string; name: string; duration: number; frames: number; additive: boolean; head_turn: number | null; softened: boolean; embedded: string | null };
+
+/** Head turns past this twist a bare neck visibly (most gameplay clips stay under 25°). */
+const BIG_TURN = 45;
+
+/** What each graph drives, in plain words (the rest show their file name). */
+const GRAPH_NAMES: Record<string, string> = {
+  hero: "Main (in a match)",
+  hero_ui: "Menus & hero select",
+  hero_locomotion: "Moving around",
+  hero_melee: "Melee",
+  hero_aim: "Aiming",
+  hero_weapon: "Weapon",
+  hero_abilities: "Abilities",
+  hero_emotes: "Emotes",
+};
+
+const words = (s: string) => s.replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+const clipName = (clip: string) => (clip.split("/").pop() ?? clip).replace(/\.vnmclip$/, "");
+const graphLabel = (name: string) => {
+  const [base, extra] = name.split(" (");
+  const nice = GRAPH_NAMES[base] ?? words(base);
+  const EXTRA: Record<string, string> = { "ooc)": "out of combat)" };
+  return extra ? `${nice} (${EXTRA[extra] ?? extra}` : nice;
+};
+/** "Hero_UI/Hero_Select/ui_hero_select" -> "Hero Select" (the state that plays the clip). */
+const screenOf = (node: string) => {
+  const parts = node.split("/");
+  return words(parts.length > 1 ? parts[parts.length - 2] : parts[0]);
+};
+
+export default function Animations({ epoch }: { active?: boolean; epoch: number }) {
+  const [heroes, setHeroes] = useState<AnimHero[] | null>(null);
+  const [hero, setHero] = useState<string>("");
+  const [graphs, setGraphs] = useState<GraphRow[]>([]);
+  const [graph, setGraph] = useState<string>("");
+  const [view, setView] = useState<GraphView | null>(null);
+  const [clips, setClips] = useState<Clip[]>([]);
+  const [pickFor, setPickFor] = useState<Slot | null>(null);
+  const [query, setQuery] = useState("");
+  const [err, setErr] = useState("");
+  const [edits, setEdits] = useState(0);
+  const [bump, setBump] = useState(0);
+
+  const h = heroes?.find((x) => x.variation === hero) ?? null;
+
+  // Build the hero's model in the background, so Preview opens the viewer at once.
+  useEffect(() => {
+    if (h?.model) invoke("model_prepare", { path: h.model }).catch(() => {});
+  }, [h?.model]);
+
+  // Heroes, once the page is first shown and whenever another VPK is opened.
+  useEffect(() => {
+    let live = true;
+    setErr("");
+    invoke<AnimHero[]>("anim_heroes")
+      .then((hs) => {
+        if (!live) return;
+        setHeroes(hs);
+        setHero((cur) => (hs.some((x) => x.variation === cur) ? cur : hs[0]?.variation ?? ""));
+      })
+      .catch((e) => live && setErr(String(e)));
+    return () => {
+      live = false;
+    };
+  }, [epoch]);
+
+  const heroNames = useHeroNames();
+  const loadGraphs = () =>
+    hero
+      ? invoke<GraphRow[]>("anim_graphs", { variation: hero }).then((gs) => {
+          setGraphs(gs);
+          setGraph((cur) => (gs.some((g) => g.path === cur) ? cur : (gs.find((g) => g.name === "hero_ui") ?? gs[0])?.path ?? ""));
+        })
+      : Promise.resolve();
+
+  useEffect(() => {
+    setPickFor(null);
+    if (!h) return;
+    loadGraphs().catch((e) => setErr(String(e)));
+    invoke<Clip[]>("anim_clips", { skeleton: h.skeleton })
+      .then(setClips)
+      .catch((e) => setErr(String(e)));
+  }, [hero, heroes]);
+
+  const loadView = () => (graph ? invoke<GraphView>("anim_graph", { path: graph }).then(setView) : Promise.resolve(setView(null)));
+  useEffect(() => {
+    setPickFor(null);
+    loadView().catch((e) => setErr(String(e)));
+  }, [graph]);
+
+  const refreshEdits = () =>
+    invoke<{ anim_edits?: number }>("game_addons")
+      .then((i) => {
+        setEdits(i.anim_edits ?? 0);
+        setBump((n) => n + 1);
+      })
+      .catch(() => {});
+  useEffect(() => {
+    void refreshEdits();
+  }, [epoch]);
+  useExternalEdits(() => {
+    void refreshEdits();
+    void loadView().catch(() => {});
+  });
+
+  const preview = (name: string) => {
+    if (!h?.model) return;
+    invoke("open_viewer_window", { path: h.model, clip: name }).catch((e) => setErr(String(e)));
+  };
+
+  async function swap(slot: Slot, to: string | null, from?: Clip) {
+    setErr("");
+    try {
+      await invoke("anim_swap", { graph, original: slot.clip, new: to, embedded: from?.embedded ?? null, skeleton: h?.skeleton ?? null });
+      await Promise.all([loadView(), loadGraphs(), refreshEdits()]);
+      setPickFor(null);
+    } catch (e) {
+      setErr(String(e));
+    }
+  }
+
+  async function setLoop(slot: Slot, on: boolean) {
+    setErr("");
+    try {
+      await invoke("anim_loop", { graph, slot: slot.index, on });
+      await Promise.all([loadView(), loadGraphs(), refreshEdits()]);
+    } catch (e) {
+      setErr(String(e));
+    }
+  }
+
+  async function soften(c: Clip, on: boolean) {
+    if (!h) return;
+    setErr("");
+    try {
+      await invoke("anim_soften", { skeleton: h.skeleton, clip: c.clip, on, embedded: c.embedded });
+      setClips(await invoke<Clip[]>("anim_clips", { skeleton: h.skeleton }));
+      await refreshEdits();
+    } catch (e) {
+      setErr(String(e));
+    }
+  }
+
+  async function revertAll() {
+    await invoke("anim_revert", { graph: null });
+    await Promise.all([loadView(), loadGraphs(), refreshEdits()]);
+  }
+
+  const shown = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return q ? clips.filter((c) => c.name.toLowerCase().includes(q) || words(c.name).toLowerCase().includes(q)) : clips;
+  }, [clips, query]);
+
+  if (err && !heroes) return <p className="vfx-err" style={{ padding: 20 }}>Could not read animations: {err}</p>;
+  if (!heroes) return <p className="muted" style={{ padding: 20 }}>Looking for hero animations…</p>;
+  if (!heroes.length) return <p className="muted" style={{ padding: 20 }}>No hero animation graphs found. Link the game VPK in the VPK Browser.</p>;
+
+  const g = graphs.find((x) => x.path === graph);
+  const slots = view?.info.slots ?? [];
+
+  return (
+    <div className="vfx anim">
+      <aside className="vfx-list">
+        <div className="step-head"><span className="step-n">1</span> Pick a hero</div>
+        <select value={hero} onChange={(e) => setHero(e.target.value)}>
+          {heroes.map((x) => (
+            <option key={x.variation} value={x.variation}>
+              {heroLabel(x.variation, heroNames)}
+              {x.in_mod ? "  (your mod)" : ""}
+            </option>
+          ))}
+        </select>
+        {h && !h.model && <p className="muted small">No model found for this hero, so preview is off.</p>}
+        <div className="step-head" style={{ marginTop: 8 }}><span className="step-n">2</span> Pick when it plays</div>
+        <ul>
+          {graphs.map((x) => (
+            <li key={x.path}>
+              <button className={"vfx-file" + (x.path === graph ? " active" : "")} onClick={() => setGraph(x.path)} title={x.path}>
+                <span className="vfx-file-name">{graphLabel(x.name)}</span>
+                {x.edited > 0 && <span className="tag warn">{x.edited} changed</span>}
+              </button>
+            </li>
+          ))}
+        </ul>
+      </aside>
+
+      <main className="vfx-main">
+        <div className="vfx-head">
+          <h2>{g ? graphLabel(g.name) : "No graph"}</h2>
+          <span className="muted small">{graph}</span>
+        </div>
+        {err && <p className="vfx-err">{err}</p>}
+
+        <div className="vfx-card">
+          <div className="step-head"><span className="step-n">3</span> What plays where</div>
+          {slots.length === 0 ? (
+            <p className="muted small">{view ? "This graph plays no clips of its own." : "Reading…"}</p>
+          ) : (
+            <table className="vfx-table anim-table">
+              <thead>
+                <tr><th>Screen / state</th><th>Plays</th><th /></tr>
+              </thead>
+              <tbody>
+                {slots.map((s) => {
+                  const now = view?.swaps[s.clip] ?? s.clip;
+                  const swapped = now !== s.clip;
+                  const screens = [...new Set(s.used_by.map(screenOf))];
+                  return (
+                    <tr key={s.index} className={pickFor?.index === s.index ? "anim-picking" : ""}>
+                      <td>
+                        <div className="anim-screens">
+                          {screens.length ? screens.map((x) => <span key={x} className="tag">{x}</span>) : <span className="muted small">not named</span>}
+                        </div>
+                      </td>
+                      <td>
+                        <b>{words(clipName(now))}</b>
+                        {swapped && <div className="muted small">was {words(clipName(s.clip))}</div>}
+                        {(() => {
+                          const c = clips.find((x) => x.name === clipName(now));
+                          if (!c || c.head_turn == null) return null;
+                          if (c.softened) return <div className="small ok-text">Neck twist softened (head turn now {Math.round(c.head_turn)}°)</div>;
+                          if (c.head_turn < BIG_TURN) return null;
+                          return (
+                            <div className="small anim-warn">
+                              Turns the head {Math.round(c.head_turn)}°, a bare neck will twist.{" "}
+                              <button className="link-btn" onClick={() => soften(c, true)}>Soften neck twist</button>
+                            </div>
+                          );
+                        })()}
+                      </td>
+                      <td className="anim-actions">
+                        {(() => {
+                          const loops = view?.loops?.[String(s.index)] ?? s.looping;
+                          return (
+                            <button
+                              className={"anim-loop" + (loops ? " on" : "")}
+                              title={loops ? "Starts over when it ends. Click to play it once and hold the last frame." : "Plays once and holds the last frame. Click to make it loop."}
+                              onClick={() => setLoop(s, !loops)}
+                            >
+                              <Repeat size={14} /> {loops ? "Loops" : "Plays once"}
+                            </button>
+                          );
+                        })()}
+                        <button
+                          title="Play this in the 3D viewer"
+                          disabled={!h?.model}
+                          onClick={() => preview(clips.find((x) => x.name === clipName(now))?.embedded ?? clipName(now))}
+                        >
+                          <Eye size={14} /> Preview
+                        </button>
+                        <button className={pickFor?.index === s.index ? "primary" : ""} onClick={() => setPickFor(pickFor?.index === s.index ? null : s)}>
+                          <Shuffle size={14} /> Change
+                        </button>
+                        {swapped && (
+                          <button title="Play the original clip again" onClick={() => swap(s, null)}>
+                            <Undo2 size={14} /> Put back
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          )}
+          {pickFor && pickFor.used_by.length > 1 && (
+            <p className="small anim-note">
+              This clip is shared: changing it changes {[...new Set(pickFor.used_by.map(screenOf))].join(", ")} together.
+            </p>
+          )}
+        </div>
+
+
+        <div className="vfx-card">
+          <div className="step-head">
+            <span className="step-n">4</span>
+            {pickFor
+              ? `Choose a new clip for ${[...new Set(pickFor.used_by.map(screenOf))].join(", ") || "this slot"}`
+              : `All of ${heroLabel(hero, heroNames)}'s animations (${clips.length})`}
+          </div>
+          <input className="anim-search" placeholder="Search animations (idle, select, taunt…)" value={query} onChange={(e) => setQuery(e.target.value)} />
+          <div className="anim-clips">
+            {shown.map((c) => {
+              const current = pickFor && clipName(view?.swaps[pickFor.clip] ?? pickFor.clip) === c.name;
+              return (
+                <div key={c.clip} className={"anim-clip" + (current ? " on" : "")}>
+                  <span className="anim-clip-name" title={c.name}>{words(c.name)}</span>
+                  {c.additive && <span className="tag warn" title="Adds on top of another pose; looks odd on its own">additive</span>}
+                  {c.embedded && (
+                    <span className="tag" title="An older animation stored inside the hero's model. Using it turns it into a clip file that goes into your mod.">
+                      old format
+                    </span>
+                  )}
+                  {c.softened ? (
+                    <button className="tag ok anim-tagbtn" title="Neck twist softened. Click to put the original back." onClick={() => soften(c, false)}>
+                      softened ×
+                    </button>
+                  ) : c.additive ? null : (
+                    <button
+                      className={"tag anim-tagbtn" + (c.head_turn != null && c.head_turn >= BIG_TURN ? " warn" : "")}
+                      title={
+                        (c.head_turn != null ? `Turns the head up to ${Math.round(c.head_turn)}° against the neck. ` : "") +
+                        "Click to spread the head turn over the neck and upper back (the head still faces the same way)."
+                      }
+                      onClick={() => soften(c, true)}
+                    >
+                      {c.head_turn != null ? `head ${Math.round(c.head_turn)}° · ` : ""}soften
+                    </button>
+                  )}
+                  <span className="muted small">{c.duration.toFixed(1)}s</span>
+                  <button disabled={!h?.model} onClick={() => preview(c.embedded ?? c.name)} title="Play in the 3D viewer">
+                    <Eye size={14} />
+                  </button>
+                  {pickFor && (
+                    <button className="primary" disabled={!!current} onClick={() => swap(pickFor, c.clip, c)}>
+                      {current ? "Playing" : "Use this"}
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+            {!shown.length && <p className="muted small">No animation matches.</p>}
+          </div>
+          <p className="muted small anim-note">
+            Only this hero's own clips fit its skeleton. "Old format" ones are older animations kept inside the hero's model; picking
+            one turns it into a clip file in your mod. Clips marked additive only add motion on top of another pose. A
+            "head N°" tag means the clip twists the head far against the neck; click it to soften that twist (it changes the clip
+            itself, for this hero only).
+          </p>
+        </div>
+
+        <div className="vfx-card">
+          <div className="step-head"><span className="step-n">5</span> Try it in the game</div>
+          <p className="small" style={{ marginTop: 0 }}>
+            {edits ? `${edits} animation graph${edits === 1 ? "" : "s"} changed, waiting to be packed. ` : "Nothing changed yet. "}
+            {edits > 0 && (
+              <button className="link-btn" onClick={revertAll}>
+                <RotateCcw size={12} /> Undo all animation changes
+              </button>
+            )}
+          </p>
+          <GameTest refresh={bump} bare />
+        </div>
+      </main>
+    </div>
+  );
+}
+

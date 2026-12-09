@@ -1,0 +1,270 @@
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { AudioLines, Clapperboard, FolderOpen, House, Image as ImageIcon, LayoutGrid, PackageOpen, Palette, Settings as SettingsIcon, type LucideIcon } from "lucide-react";
+import Browser, { type Opened, type OpenRequest } from "./pages/Browser";
+import Home from "./pages/Home";
+import logoUrl from "./assets/logo.png";
+import Voicelines from "./pages/Voicelines";
+import Placeholder from "./pages/Placeholder";
+import VfxRecolor from "./pages/VfxRecolor";
+import Animations from "./pages/Animations";
+import Images from "./pages/Images";
+import Extractor from "./pages/Extractor";
+import Settings from "./pages/Settings";
+import Library from "./pages/Library";
+import Tour from "./components/Tour";
+import Snow, { THEME_PARTICLES } from "./components/Snow";
+import Ritoshark from "./components/Ritoshark";
+import Welcome from "./components/Welcome";
+import EditBar from "./components/EditBar";
+import KofiButton from "./components/KofiButton";
+import { getSettings, memory, remember, setSettings, useSettings } from "./lib/settings";
+// three.js is big; only the viewer window needs it.
+const ViewerWindow = lazy(() => import("./viewer/ViewerWindow"));
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
+
+/** The model viewer lives in its own window, labelled "viewer" by the backend. */
+function isViewerWindow() {
+  try {
+    if (new URLSearchParams(location.search).get("view") === "viewer") return true; // for tests
+    return getCurrentWebviewWindow().label === "viewer";
+  } catch {
+    return false;
+  }
+}
+const VIEWER = isViewerWindow();
+
+type PageId = "home" | "browser" | "voicelines" | "vfx" | "anims" | "images" | "extract" | "mods" | "settings";
+
+const PAGES: { id: PageId; label: string; hint: string; needsVpk: boolean; ready: boolean; blurb?: string }[] = [
+  { id: "home", label: "Home", hint: "Start here", needsVpk: false, ready: true },
+  { id: "browser", label: "VPK Browser", hint: "Open a mod, look at its files", needsVpk: false, ready: true },
+  { id: "voicelines", label: "Voicelines", hint: "Listen, replace or mute lines", needsVpk: true, ready: true },
+  { id: "vfx", label: "Recolor", hint: "Change ability effect colors", needsVpk: true, ready: true },
+  { id: "anims", label: "Animations", hint: "See and swap what plays when", needsVpk: true, ready: true },
+  { id: "images", label: "Icons & HUD", hint: "Change hero icons, HUD and item images", needsVpk: true, ready: true },
+  { id: "extract", label: "Extractor", hint: "Get game models out for Blender", needsVpk: false, ready: true },
+  { id: "mods", label: "Mod Library", hint: "Name, thumbnail and credit your mods", needsVpk: false, ready: true },
+  { id: "settings", label: "Settings", hint: "Themes, size, memory", needsVpk: false, ready: true },
+];
+
+/** Sidebar icons (lucide). */
+const ICONS: Record<PageId, LucideIcon> = {
+  home: House,
+  browser: FolderOpen,
+  voicelines: AudioLines,
+  vfx: Palette,
+  anims: Clapperboard,
+  images: ImageIcon,
+  extract: PackageOpen,
+  mods: LayoutGrid,
+  settings: SettingsIcon,
+};
+const Icon = ({ id }: { id: PageId }) => {
+  const C = ICONS[id];
+  return <C className="nav-icon" size={16} strokeWidth={2} />;
+};
+
+const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
+
+export default function App() {
+  if (VIEWER)
+    return (
+      <Suspense fallback={<p className="muted">Loading viewer…</p>}>
+        <ViewerWindow />
+      </Suspense>
+    );
+  return <MainApp />;
+}
+
+const startPage = (): PageId => {
+  const p = memory().page as PageId | undefined;
+  // Pages that need a mod wait for it to reopen; Home or Browser are safe to start on.
+  return p && PAGES.some((x) => x.id === p) ? p : "home";
+};
+
+function MainApp() {
+  const settings = useSettings();
+  // The opening screen (greeting, continue or new session); always on the first launch.
+  const [welcoming, setWelcoming] = useState(() => settings.welcome || !settings.userName);
+  const [page, setPage] = useState<PageId>(() => (!welcoming && settings.rememberPage ? startPage() : "home"));
+  const [touring, setTouring] = useState(false);
+  const [openReq, setOpenReq] = useState<OpenRequest>({ n: 0 });
+  // Bumped whenever the opened VPK or its game layer changes, so pages reload.
+  const [epoch, setEpoch] = useState(0);
+  const [opened, setOpened] = useState<Opened | null>(null);
+  const [visited, setVisited] = useState<Set<PageId>>(new Set(["home", "browser"]));
+  const current = PAGES.find((p) => p.id === page)!;
+  const go = (id: PageId) => {
+    setPage(id);
+    remember({ page: id });
+    setVisited((v) => (v.has(id) ? v : new Set(v).add(id)));
+  };
+  const resume = (reopen: boolean, toPage: boolean) => {
+    const last = memory().lastVpk;
+    if (reopen && last) setOpenReq((r) => ({ n: r.n + 1, path: last }));
+    if (toPage) go(startPage());
+  };
+  // Without the opening screen, the settings decide what comes back.
+  useEffect(() => {
+    if (welcoming) return;
+    resume(settings.reopenLast, settings.rememberPage);
+    if (!settings.tutorialDone) setTouring(true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  const closeWelcome = (cont: boolean) => {
+    setWelcoming(false);
+    if (cont) resume(true, true);
+    else go("home");
+    if (!getSettings().tutorialDone) setTouring(true);
+  };
+  const endTour = () => {
+    setTouring(false);
+    setSettings({ tutorialDone: true });
+  };
+  // Pages that edit a mod are only built once a VPK is open (they cost nothing until then).
+  const show = (id: PageId) => visited.has(id) && opened != null;
+
+  // The highlight behind the active page glides between sidebar items.
+  const navRef = useRef<HTMLElement>(null);
+  const [pill, setPill] = useState<{ top: number; height: number } | null>(null);
+  useLayoutEffect(() => {
+    const place = () => {
+      const el = navRef.current?.querySelector<HTMLElement>(".nav.active");
+      if (el) setPill({ top: el.offsetTop, height: el.offsetHeight });
+    };
+    place();
+    window.addEventListener("resize", place);
+    const ro = navRef.current ? new ResizeObserver(place) : null;
+    if (navRef.current) ro?.observe(navRef.current);
+    return () => {
+      window.removeEventListener("resize", place);
+      ro?.disconnect();
+    };
+  }, [page]);
+
+  return (
+    <div className="shell">
+      <nav className="sidebar" ref={navRef}>
+        {pill && <div className="nav-pill" style={{ top: pill.top, height: pill.height }} />}
+        <div className="brand">
+          <img className="logo" src={logoUrl} alt="" />
+          <span>
+            Deadforge
+          </span>
+        </div>
+        {PAGES.map((p) => (
+          <button
+            key={p.id}
+            data-tour={p.id}
+            className={"nav" + (p.id === page ? " active" : "") + (!p.ready ? " later" : "")}
+            onClick={() => go(p.id)}
+            title={p.needsVpk && !opened ? "Open a VPK first (VPK Browser)" : p.hint}
+          >
+            <Icon id={p.id} />
+            <span className="nav-label">{p.label}</span>
+            <span className="nav-hint">{p.hint}</span>
+          </button>
+        ))}
+        <div className="side-foot" data-tour="opened">
+          <div className="side-foot-title">
+            <span className={"dot" + (opened ? " on" : "")} />
+            Opened mod
+          </div>
+          {opened ? (
+            <>
+              <div className="side-foot-name" title={opened.path}>
+                {fileName(opened.path)}
+              </div>
+              <div className="muted small">
+                {opened.files.toLocaleString()} files
+                {opened.game ? " · game linked" : " · no game VPK"}
+              </div>
+            </>
+          ) : (
+            <div className="muted small">None yet. Open one in the VPK Browser.</div>
+          )}
+        </div>
+      </nav>
+      <main className="content">
+        {/* Pages stay mounted so switching tabs keeps their state. */}
+        <div className="page" hidden={page !== "home"}>
+          <Home
+            active={page === "home"}
+            opened={opened}
+            go={go}
+            startTour={() => setTouring(true)}
+            openVpk={(path) => {
+              go("browser");
+              setOpenReq((r) => ({ n: r.n + 1, path }));
+            }}
+          />
+        </div>
+        <div className="page" hidden={page !== "browser"}>
+          <Browser
+            request={openReq}
+            onChanged={(o) => {
+              setOpened(o);
+              remember({ lastVpk: o.path });
+              setEpoch((n) => n + 1);
+            }}
+          />
+        </div>
+        {show("voicelines") && (
+          <div className="page" hidden={page !== "voicelines"}>
+            <Voicelines active={page === "voicelines"} epoch={epoch} />
+          </div>
+        )}
+        {show("vfx") && (
+          <div className="page" hidden={page !== "vfx"}>
+            <VfxRecolor active={page === "vfx"} epoch={epoch} />
+          </div>
+        )}
+        {show("anims") && (
+          <div className="page" hidden={page !== "anims"}>
+            <Animations active={page === "anims"} epoch={epoch} />
+          </div>
+        )}
+        {show("images") && (
+          <div className="page" hidden={page !== "images"}>
+            <Images active={page === "images"} epoch={epoch} />
+          </div>
+        )}
+        {visited.has("extract") && (
+          <div className="page" hidden={page !== "extract"}>
+            <Extractor active={page === "extract"} />
+          </div>
+        )}
+        {current.needsVpk && !opened && (
+          <div className="empty-page">
+            <div className="empty-card">
+              <h1>{current.label}</h1>
+              <p>{current.hint}. First open the mod you want to change.</p>
+              <button className="primary" onClick={() => go("browser")}>
+                Go to VPK Browser
+              </button>
+            </div>
+          </div>
+        )}
+        {visited.has("mods") && (
+          <div className="page" hidden={page !== "mods"}>
+            <Library
+              active={page === "mods"}
+              openVpk={(path) => {
+                go("browser");
+                setOpenReq((r) => ({ n: r.n + 1, path }));
+              }}
+            />
+          </div>
+        )}
+        {page === "settings" && <Settings startTour={() => setTouring(true)} />}
+        {!current.ready && <Placeholder title={current.label} blurb={current.blurb ?? ""} />}
+      </main>
+      {touring && <Tour onDone={endTour} />}
+      {welcoming && <Welcome onContinue={() => closeWelcome(true)} onNew={() => closeWelcome(false)} />}
+      {THEME_PARTICLES[settings.theme] && settings.effects && !settings.reduceMotion && <Snow kind={THEME_PARTICLES[settings.theme]} />}
+      <Ritoshark />
+      <EditBar epoch={epoch} opened={opened != null} />
+      <KofiButton />
+    </div>
+  );
+}

@@ -1,0 +1,415 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import { Bone, Boxes, Check, Clapperboard, Download, FolderOpen, Image as ImageIcon, Layers, Plus, Search, Triangle, Users, X } from "lucide-react";
+import { heroLabel, useHeroNames } from "../lib/heroes";
+import ModelPreview from "../components/ModelPreview";
+import Thumb from "../components/Thumb";
+
+type ModelEntry = { path: string; size: number };
+type Result = { path: string; ok: boolean; files: string[]; error: string | null };
+type TexRef = { slot: string; path: string; file: string; found: boolean };
+type Summary = {
+  stats: { vertices: number; triangles: number; bones: number; materials: number; clips: number };
+  clips: { name: string }[];
+  materials: { path: string; file: string; found: boolean; shader: string; textures: TexRef[] }[];
+};
+
+const GROUPS = [
+  { id: "heroes", label: "Heroes", test: (p: string) => /^models\/heroes(_staging|_wip)?\//.test(p) },
+  { id: "abilities", label: "Abilities", test: (p: string) => /^models\/(abilities|particle)\//.test(p) },
+  { id: "weapons", label: "Weapons", test: (p: string) => /weapon|\/guns?\//.test(p) },
+  { id: "npcs", label: "NPCs", test: (p: string) => /^models\/npc/.test(p) },
+  { id: "items", label: "Items", test: (p: string) => /^models\/(items|props_gameplay)\//.test(p) },
+  { id: "props", label: "Props", test: (p: string) => /^models\/props/.test(p) },
+  { id: "world", label: "World", test: (p: string) => /^models\/(architecture|hideout|factory|park|foliage|railings)\//.test(p) },
+  { id: "all", label: "Everything", test: () => true },
+] as const;
+type GroupId = (typeof GROUPS)[number]["id"];
+
+const KEY = "df.extractor";
+const saved = (): { pak?: string; out?: string; glb?: boolean; raw?: boolean } => {
+  try {
+    return JSON.parse(localStorage.getItem(KEY) ?? "{}");
+  } catch {
+    return {};
+  }
+};
+const save = (p: object) => localStorage.setItem(KEY, JSON.stringify({ ...saved(), ...p }));
+
+/** The hero a model belongs to: models/heroes_staging/<hero>/... */
+const heroOf = (p: string) => /^models\/heroes[^/]*\/([^/]+)\//.exec(p)?.[1] ?? null;
+/** Its portrait: panorama/images/heroes/<hero>_sm_psd (without _v2 and the like). */
+const portrait = (hero: string) => `panorama/images/heroes/${hero.replace(/_v\d+$/, "")}_sm_psd.vtex_c`;
+const fmt = (b: number) => (b > 1048576 ? (b / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(b / 1024)) + " KB");
+const stem = (p: string) => p.slice(p.lastIndexOf("/") + 1).replace(/\.vmdl_c$/, "");
+const img = (path: string, max = 128) => invoke<string>("extractor_image", { path, max });
+
+/** Get game models out as .glb (opens in Blender) or as their raw compiled files, with a live preview. */
+export default function Extractor({ active }: { active: boolean }) {
+  const [pak, setPak] = useState<string | null>(null);
+  const [models, setModels] = useState<ModelEntry[] | null>(null);
+  const [err, setErr] = useState("");
+  const [group, setGroup] = useState<GroupId>("heroes");
+  const [hero, setHero] = useState<string | null>(null);
+  const [q, setQ] = useState("");
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [focus, setFocus] = useState<string | null>(null);
+  const [out, setOut] = useState(saved().out ?? "");
+  const [glb, setGlb] = useState(saved().glb ?? true);
+  const [raw, setRaw] = useState(saved().raw ?? false);
+  const [progress, setProgress] = useState<{ i: number; n: number; path: string } | null>(null);
+  const [results, setResults] = useState<Result[] | null>(null);
+  const names = useHeroNames();
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const openPak = async (path?: string | null) => {
+    setErr("");
+    try {
+      const r = await invoke<{ path: string; models: number }>("extractor_open", { path: path ?? null });
+      setPak(r.path);
+      save({ pak: r.path });
+      setModels(await invoke<ModelEntry[]>("extractor_models"));
+    } catch (e) {
+      setErr(String(e));
+    }
+  };
+  useEffect(() => {
+    if (active && !pak) void openPak(saved().pak);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
+  useEffect(() => {
+    const un = listen<[number, number, string]>("extract-progress", (e) => setProgress({ i: e.payload[0], n: e.payload[1], path: e.payload[2] }));
+    return () => {
+      void un.then((f) => f());
+    };
+  }, []);
+
+  // Heroes with models, by name.
+  const heroes = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const x of models ?? []) {
+      const h = heroOf(x.path);
+      if (h) m.set(h, (m.get(h) ?? 0) + 1);
+    }
+    return [...m.entries()].sort((a, b) => heroLabel(a[0], names).localeCompare(heroLabel(b[0], names)));
+  }, [models, names]);
+
+  const shown = useMemo(() => {
+    if (!models) return [];
+    const g = GROUPS.find((x) => x.id === group)!;
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    return models.filter((m) => {
+      if (!g.test(m.path)) return false;
+      const h = heroOf(m.path);
+      if (group === "heroes" && hero && h !== hero) return false;
+      const hay = (m.path + " " + (h ? heroLabel(h, names) : "")).toLowerCase();
+      return words.every((w) => hay.includes(w));
+    });
+  }, [models, group, hero, q, names]);
+  const rows = shown.slice(0, 500);
+
+  // Something to look at straight away.
+  useEffect(() => {
+    if (rows.length && (!focus || !shown.some((m) => m.path === focus))) setFocus(rows[0].path);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [shown]);
+
+  const toggle = (p: string) =>
+    setPicked((s) => {
+      const n = new Set(s);
+      if (n.has(p)) n.delete(p);
+      else n.add(p);
+      return n;
+    });
+
+  const onKey = (e: React.KeyboardEvent) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && e.key !== " ") return;
+    e.preventDefault();
+    if (e.key === " ") {
+      if (focus) toggle(focus);
+      return;
+    }
+    const i = rows.findIndex((r) => r.path === focus);
+    const next = rows[Math.max(0, Math.min(rows.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)))];
+    if (next) {
+      setFocus(next.path);
+      listRef.current?.querySelector(`[data-p="${CSS.escape(next.path)}"]`)?.scrollIntoView({ block: "nearest" });
+    }
+  };
+
+  async function pickOut() {
+    const d = await open({ directory: true, title: "Where to put the extracted models" });
+    if (typeof d === "string") {
+      setOut(d);
+      save({ out: d });
+      return d;
+    }
+    return null;
+  }
+  async function extract(paths: string[]) {
+    const dir = out || (await pickOut());
+    if (!dir || !paths.length) return;
+    setResults(null);
+    setProgress({ i: 0, n: paths.length, path: "" });
+    try {
+      setResults(await invoke<Result[]>("extractor_export", { paths, outDir: dir, glb, raw }));
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setProgress(null);
+    }
+  }
+
+  return (
+    <div className="ex2">
+      <header className="ex2-top">
+        <div className="seg">
+          {GROUPS.map((g) => (
+            <button key={g.id} className={g.id === group ? "on" : ""} onClick={() => (setGroup(g.id), setHero(null))}>
+              {g.label}
+            </button>
+          ))}
+        </div>
+        <label className="img-search">
+          <Search size={14} />
+          <input placeholder="Search models… (hero names work)" value={q} onChange={(e) => setQ(e.target.value)} />
+          {q && (
+            <button className="search-clear" onClick={() => setQ("")}>
+              <X size={13} />
+            </button>
+          )}
+        </label>
+        <span className="muted small">{models ? `${shown.length.toLocaleString()} models` : pak ? "Loading the game files…" : ""}</span>
+        <span className="ex2-src muted small" title={pak ?? ""}>
+          <FolderOpen size={13} /> {pak ? pak.split(/[\\/]/).slice(-3).join("/") : "game files not found"}
+          <button
+            className="small-btn ghost"
+            onClick={async () => {
+              const p = await open({ multiple: false, title: "Deadlock's game/citadel/pak01_dir.vpk", filters: [{ name: "VPK", extensions: ["vpk"] }] });
+              if (typeof p === "string") void openPak(p);
+            }}
+          >
+            Change…
+          </button>
+        </span>
+      </header>
+
+      {group === "heroes" && heroes.length > 0 && (
+        <div className="ex2-heroes">
+          <button className={"ex2-hero all" + (!hero ? " on" : "")} onClick={() => setHero(null)}>
+            <span className="ex2-portrait">
+              <Users size={20} />
+            </span>
+            <span className="ex2-hname">All heroes</span>
+          </button>
+          {heroes.map(([h, n]) => (
+            <button key={h} className={"ex2-hero" + (hero === h ? " on" : "")} onClick={() => setHero(hero === h ? null : h)} title={`${heroLabel(h, names)}: ${n} models`}>
+              <Thumb id={"ex:" + portrait(h)} className="ex2-portrait" load={() => img(portrait(h), 96)} fallback={<span>{heroLabel(h, names).slice(0, 1)}</span>} />
+              <span className="ex2-hname">{heroLabel(h, names).replace(/ \(.*\)$/, "")}</span>
+              <span className="ex2-hcount">{n}</span>
+            </button>
+          ))}
+        </div>
+      )}
+
+      {err && <p className="status small">{err}</p>}
+
+      <div className="ex2-body">
+        <div className="ex2-list" ref={listRef} tabIndex={0} onKeyDown={onKey}>
+          {rows.map((m) => {
+            const h = heroOf(m.path);
+            return (
+              <div key={m.path} data-p={m.path} className={"ex2-row" + (focus === m.path ? " focus" : "") + (picked.has(m.path) ? " on" : "")} onClick={() => setFocus(m.path)} title={m.path}>
+                <input type="checkbox" checked={picked.has(m.path)} onClick={(e) => e.stopPropagation()} onChange={() => toggle(m.path)} />
+                {h ? (
+                  <Thumb id={"ex:" + portrait(h)} className="ex2-mini" load={() => img(portrait(h), 96)} fallback={<Boxes size={14} />} />
+                ) : (
+                  <span className="ex2-mini">
+                    <Boxes size={14} />
+                  </span>
+                )}
+                <span className="ex2-rname">
+                  <b>{stem(m.path)}</b>
+                  <span className="muted small">{m.path.slice(7, m.path.lastIndexOf("/"))}</span>
+                </span>
+                <span className="muted small ex2-size">{fmt(m.size)}</span>
+              </div>
+            );
+          })}
+          {models && shown.length === 0 && <p className="muted small ex2-empty">Nothing matches.</p>}
+          {shown.length > rows.length && <p className="muted small ex2-empty">Showing 500 of {shown.length.toLocaleString()}. Search to narrow it down.</p>}
+        </div>
+
+        <section className="ex2-preview">
+          {focus ? (
+            <FocusCard key={focus} path={focus} names={names} picked={picked.has(focus)} onPick={() => toggle(focus)} onExtract={() => extract([focus])} busy={!!progress} />
+          ) : (
+            <div className="details-empty">
+              <Boxes size={30} />
+              <p>Pick a model to see it here.</p>
+            </div>
+          )}
+        </section>
+
+        <aside className="ex2-side">
+          <div className="sec-title">Extract list</div>
+          {picked.size === 0 ? (
+            <p className="muted small">Tick models (or press Space on one) to collect them here, then extract them all at once.</p>
+          ) : (
+            <div className="ex2-queue">
+              {[...picked].map((p) => (
+                <div key={p} className="ex2-qrow" title={p}>
+                  <span onClick={() => setFocus(p)}>{stem(p)}</span>
+                  <button className="ghost small-btn" onClick={() => toggle(p)} title="Take it off the list">
+                    <X size={12} />
+                  </button>
+                </div>
+              ))}
+              <button className="small-btn ghost" onClick={() => setPicked(new Set())}>
+                Clear all
+              </button>
+            </div>
+          )}
+          <div className="sec-title">As</div>
+          <label className="alpha-opt">
+            <input type="checkbox" checked={glb} onChange={(e) => (setGlb(e.target.checked), save({ glb: e.target.checked }))} /> <b>.glb</b> with textures and skeleton (opens in Blender)
+          </label>
+          <label className="alpha-opt">
+            <input type="checkbox" checked={raw} onChange={(e) => (setRaw(e.target.checked), save({ raw: e.target.checked }))} /> <b>Raw game files</b> (model, materials, textures)
+          </label>
+          <div className="ex-out">
+            <span className="muted small">Save to</span>
+            <span className="mono small" title={out}>
+              {out || "pick a folder"}
+            </span>
+            <button className="small-btn ghost" onClick={pickOut}>
+              <FolderOpen size={13} /> Folder…
+            </button>
+          </div>
+          <button className="primary" disabled={!picked.size || (!glb && !raw) || !!progress} onClick={() => extract([...picked])}>
+            <Download size={14} /> {progress ? `Extracting ${Math.min(progress.i + 1, progress.n)} of ${progress.n}…` : `Extract ${picked.size || ""}`}
+          </button>
+          {progress && (
+            <div className="ex2-bar">
+              <span style={{ width: `${(progress.i / Math.max(1, progress.n)) * 100}%` }} />
+            </div>
+          )}
+          {progress?.path && <p className="muted small mono">{stem(progress.path)}</p>}
+          {results && (
+            <div className="ex-results small">
+              <p className="ok-text">
+                <Check size={13} /> {results.filter((r) => r.ok).length} of {results.length} extracted to <span className="mono">{out}</span>
+              </p>
+              {results
+                .filter((r) => !r.ok)
+                .map((r) => (
+                  <p key={r.path} className="status">
+                    {stem(r.path)}: {r.error}
+                  </p>
+                ))}
+            </div>
+          )}
+        </aside>
+      </div>
+    </div>
+  );
+}
+
+function FocusCard({
+  path,
+  names,
+  picked,
+  onPick,
+  onExtract,
+  busy,
+}: {
+  path: string;
+  names: Record<string, string>;
+  picked: boolean;
+  onPick: () => void;
+  onExtract: () => void;
+  busy: boolean;
+}) {
+  const [sum, setSum] = useState<Summary | null>(null);
+  const [err, setErr] = useState("");
+  useEffect(() => {
+    let live = true;
+    invoke<Summary>("extractor_preview", { path })
+      .then((s) => live && setSum(s))
+      .catch((e) => live && setErr(String(e)));
+    return () => {
+      live = false;
+    };
+  }, [path]);
+  const h = heroOf(path);
+  const textures = sum?.materials.flatMap((m) => m.textures.filter((t) => t.found && !t.path.startsWith("materials/default/"))) ?? [];
+  const uniq = [...new Map(textures.map((t) => [t.file, t])).values()];
+  return (
+    <div className="ex2-focus">
+      <div className="ex2-fhead">
+        <div>
+          <div className="ex2-fname">{stem(path)}</div>
+          <div className="muted small mono">{path}</div>
+        </div>
+        {h && <span className="tbadge ft-purple">{heroLabel(h, names)}</span>}
+      </div>
+      <ModelPreview id={path} load={() => invoke<ArrayBuffer>("extractor_glb", { path })} height={360} />
+      {err && <p className="status small">{err}</p>}
+      {sum && (
+        <div className="ex2-stats">
+          <span>
+            <Triangle size={13} /> {sum.stats.triangles.toLocaleString()} triangles
+          </span>
+          <span>
+            <Bone size={13} /> {sum.stats.bones} bones
+          </span>
+          <span>
+            <Layers size={13} /> {sum.materials.length} material{sum.materials.length === 1 ? "" : "s"}
+          </span>
+          <span>
+            <Clapperboard size={13} /> {sum.stats.clips} animation{sum.stats.clips === 1 ? "" : "s"}
+          </span>
+          <span>
+            <ImageIcon size={13} /> {uniq.length} texture{uniq.length === 1 ? "" : "s"}
+          </span>
+        </div>
+      )}
+      <div className="ex2-actions">
+        <button className={picked ? "" : "primary"} onClick={onPick}>
+          {picked ? <Check size={14} /> : <Plus size={14} />} {picked ? "On the extract list" : "Add to extract list"}
+        </button>
+        <button onClick={onExtract} disabled={busy}>
+          <Download size={14} /> Extract just this
+        </button>
+      </div>
+      {uniq.length > 0 && (
+        <>
+          <div className="sec-title">Textures</div>
+          <div className="ex2-texgrid">
+            {uniq.map((t) => (
+              <div key={t.file} className="ex2-tex" title={t.path}>
+                <Thumb id={"ex:" + t.file} className="checker" load={() => img(t.file, 192)} fallback={<ImageIcon size={16} />} />
+                <span className="small muted">{t.slot.replace(/^g_t/, "")}</span>
+              </div>
+            ))}
+          </div>
+        </>
+      )}
+      {sum && sum.clips.length > 0 && (
+        <>
+          <div className="sec-title">Animations ({sum.clips.length})</div>
+          <div className="ex2-clips">
+            {sum.clips.slice(0, 60).map((c, i) => (
+              <span key={i} className="tag">
+                {c.name}
+              </span>
+            ))}
+            {sum.clips.length > 60 && <span className="muted small">and {sum.clips.length - 60} more</span>}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}

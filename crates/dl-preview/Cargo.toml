@@ -1,0 +1,18 @@
+[package]
+name = "dl-preview"
+description = "Turn Source 2 resources (vtex_c, later vmdl_c / vsnd_c) into things a UI can show"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+lz4_flex = { version = "0.11", default-features = false, features = ["std"] }
+# MIT. Not on crates.io (the crates.io crate named `morphic` is unrelated),
+# so it is pulled from git and pinned to an exact commit.
+morphic = { git = "https://github.com/Slush97/vpkmerge", rev = "df03da47af66cf914f80adfa166c61982acd78a2" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+half = "2"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+gltf = { version = "1", default-features = false }
+serde_json = "1"

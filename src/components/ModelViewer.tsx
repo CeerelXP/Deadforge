@@ -1,0 +1,532 @@
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
+import * as THREE from "three";
+import { RotateCcw } from "lucide-react";
+import type { BoneConstraint } from "../types";
+import { GLTFLoader, type GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+
+type Stats = { meshes: number; vertices: number; triangles: number };
+
+export type PlayState = { time: number; duration: number; playing: boolean };
+
+/** Controls for the animation of the model on screen. */
+export type ViewerHandle = {
+  /** Play a skeleton-only .glb holding one animation on the loaded model. */
+  playClip(glb: ArrayBuffer): Promise<void>;
+  setPlaying(on: boolean): void;
+  setSpeed(x: number): void;
+  setLoop(on: boolean): void;
+  seek(seconds: number): void;
+  /** Stop animating and return to the bind pose. */
+  bindPose(): void;
+};
+
+type Callbacks = {
+  state(s: PlayState): void;
+  finished(): void;
+};
+
+type Viewer = ViewerHandle & {
+  load(glb: ArrayBuffer): Promise<Stats | null>;
+  setConstraints(list: BoneConstraint[]): void;
+  setWireframe(on: boolean): void;
+  resetView(): void;
+  dispose(): void;
+};
+
+/** Free GPU memory held by an object tree (geometry, materials, textures). */
+function disposeTree(root: THREE.Object3D) {
+  root.traverse((o) => {
+    const mesh = o as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    mesh.geometry?.dispose();
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const m of mats) {
+      if (!m) continue;
+      for (const v of Object.values(m)) {
+        if (v instanceof THREE.Texture) v.dispose();
+      }
+      m.dispose();
+    }
+  });
+}
+
+function createViewer(host: HTMLElement, cb: Callbacks): Viewer {
+  // Transparent canvas: the backdrop gradient is CSS (.mv-canvas), so it costs nothing to draw.
+  const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
+  // Film-like tone mapping keeps bright highlights from clipping to flat white.
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.05;
+  renderer.setClearColor(0x000000, 0);
+  host.appendChild(renderer.domElement);
+
+  const scene = new THREE.Scene();
+  const camera = new THREE.PerspectiveCamera(40, 1, 0.01, 1000);
+
+  // Image-based lighting: metal and glossy parts need something to reflect, or they render black.
+  // Baked once from a small procedural studio room.
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+  pmrem.dispose();
+  scene.environment = envTex;
+
+  // A soft key, a cool fill from below and a purple rim to lift the silhouette off the backdrop.
+  scene.add(new THREE.HemisphereLight(0xf2ecff, 0x1a1424, 0.35));
+  const key = new THREE.DirectionalLight(0xfff4e8, 1.6);
+  key.position.set(2.5, 4, 3);
+  scene.add(key);
+  const rim = new THREE.DirectionalLight(0xb27cff, 1.1);
+  rim.position.set(-3, 2.5, -3.5);
+  scene.add(rim);
+
+  // Soft contact shadow: one blurred disc under the feet (no shadow maps to render).
+  const shadowTex = (() => {
+    const c = document.createElement("canvas");
+    c.width = c.height = 128;
+    const g = c.getContext("2d")!;
+    const r = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+    r.addColorStop(0, "rgba(0,0,0,0.55)");
+    r.addColorStop(0.5, "rgba(0,0,0,0.25)");
+    r.addColorStop(1, "rgba(0,0,0,0)");
+    g.fillStyle = r;
+    g.fillRect(0, 0, 128, 128);
+    return new THREE.CanvasTexture(c);
+  })();
+  const shadow = new THREE.Mesh(
+    new THREE.PlaneGeometry(1, 1),
+    new THREE.MeshBasicMaterial({ map: shadowTex, transparent: true, depthWrite: false, toneMapped: false }),
+  );
+  shadow.rotation.x = -Math.PI / 2;
+  shadow.position.y = 0.001;
+  shadow.renderOrder = -1;
+  scene.add(shadow);
+
+  const grid = new THREE.GridHelper(2, 20, 0x4a2f6e, 0x221c2e);
+  (grid.material as THREE.Material).transparent = true;
+  (grid.material as THREE.Material).opacity = 0.7;
+  (grid.material as THREE.Material).depthWrite = false;
+  scene.add(grid);
+
+  const controls = new OrbitControls(camera, renderer.domElement);
+  controls.enableDamping = false; // render-on-demand: no animation loop needed
+  controls.screenSpacePanning = true;
+
+  // Idle viewer costs no GPU: draw only when something changed.
+  let raf = 0;
+  const render = () => {
+    raf = 0;
+    renderer.render(scene, camera);
+  };
+  const requestRender = () => {
+    if (!raf) raf = requestAnimationFrame(render);
+  };
+  controls.addEventListener("change", requestRender);
+
+  const ro = new ResizeObserver(() => {
+    const w = host.clientWidth;
+    const h = host.clientHeight;
+    if (!w || !h) return;
+    renderer.setSize(w, h);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+    requestRender();
+  });
+  ro.observe(host);
+
+  const loader = new GLTFLoader();
+  const parse = (glb: ArrayBuffer) =>
+    new Promise<GLTF>((resolve, reject) => loader.parse(glb, "", resolve, reject));
+
+  let model: THREE.Object3D | null = null;
+  let wireframe = false;
+  let loadToken = 0;
+  let disposed = false;
+  const home = { pos: new THREE.Vector3(0, 1, 3), target: new THREE.Vector3(0, 0.5, 0) };
+
+  // ---- animation ----------------------------------------------------------
+  let mixer: THREE.AnimationMixer | null = null;
+  let action: THREE.AnimationAction | null = null;
+  let clipDuration = 0;
+  let playing = false;
+  let speed = 1;
+  let loopOn = true;
+  let playToken = 0;
+  let animRaf = 0;
+  let lastTs = 0;
+  let lastReport = 0;
+
+  // ---- bone constraints ----------------------------------------------------
+  // Custom models skin to `*_fit` bones the clips never touch; the game makes each copy its
+  // animated bone. Applied after every animation update, in the order given (parents first).
+  let constraintList: BoneConstraint[] = [];
+  let bound: { kind: string; slave: THREE.Object3D; target: THREE.Object3D; q: THREE.Quaternion; v: THREE.Vector3 }[] = [];
+  const tq = new THREE.Quaternion();
+  const pq = new THREE.Quaternion();
+  const tp = new THREE.Vector3();
+
+  function bindConstraints() {
+    bound = [];
+    if (!model) return;
+    const byName = new Map<string, THREE.Object3D>();
+    model.traverse((o) => {
+      if (o.name && !byName.has(o.name)) byName.set(o.name, o);
+    });
+    const find = (n: string) => byName.get(n) ?? byName.get(THREE.PropertyBinding.sanitizeNodeName(n));
+    for (const c of constraintList) {
+      const slave = find(c.slave);
+      const target = find(c.target);
+      if (!slave || !target || !slave.parent) continue;
+      bound.push({ kind: c.kind, slave, target, q: new THREE.Quaternion(...c.q_offset), v: new THREE.Vector3(...c.v_offset) });
+    }
+  }
+
+  function applyConstraints() {
+    for (const c of bound) {
+      const parent = c.slave.parent!;
+      if (c.kind !== "point") {
+        c.target.getWorldQuaternion(tq).multiply(c.q);
+        parent.getWorldQuaternion(pq);
+        c.slave.quaternion.copy(pq.invert().multiply(tq));
+      }
+      if (c.kind !== "orient") {
+        c.target.updateWorldMatrix(true, false);
+        tp.copy(c.v).applyMatrix4(c.target.matrixWorld);
+        parent.updateWorldMatrix(true, false);
+        c.slave.position.copy(parent.worldToLocal(tp));
+      }
+      c.slave.updateMatrixWorld(true);
+    }
+  }
+
+  function report(force = false) {
+    const now = performance.now();
+    if (!force && now - lastReport < 66) return; // ~15 updates a second is plenty for a slider
+    lastReport = now;
+    cb.state({ time: action?.time ?? 0, duration: clipDuration, playing });
+  }
+
+  function tick(ts: number) {
+    animRaf = 0;
+    if (!mixer || !playing) return;
+    const dt = lastTs ? Math.min((ts - lastTs) / 1000, 0.1) : 0; // cap: tab was hidden
+    lastTs = ts;
+    mixer.update(dt);
+    applyConstraints();
+    renderer.render(scene, camera);
+    report();
+    if (playing) animRaf = requestAnimationFrame(tick);
+  }
+
+  function startLoop() {
+    lastTs = 0;
+    if (!animRaf) animRaf = requestAnimationFrame(tick);
+  }
+
+  function dropAnimation() {
+    playToken++;
+    playing = false;
+    action = null;
+    clipDuration = 0;
+    if (mixer) {
+      mixer.stopAllAction();
+      if (model) mixer.uncacheRoot(model);
+    }
+    mixer = null;
+  }
+
+  function resetSkeleton() {
+    model?.traverse((o) => {
+      const sm = o as THREE.SkinnedMesh;
+      if (sm.isSkinnedMesh) sm.skeleton.pose();
+    });
+  }
+
+  // ---- model --------------------------------------------------------------
+  function applyWireframe() {
+    model?.traverse((o) => {
+      const mesh = o as THREE.Mesh;
+      if (!mesh.isMesh) return;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) (m as THREE.MeshStandardMaterial).wireframe = wireframe;
+    });
+  }
+
+  function clearModel() {
+    dropAnimation();
+    if (!model) return;
+    scene.remove(model);
+    disposeTree(model);
+    model = null;
+  }
+
+  /** Stand the model on the grid, centred, and point the camera at it. */
+  function frame(obj: THREE.Object3D) {
+    obj.updateMatrixWorld(true);
+    const box = new THREE.Box3().setFromObject(obj);
+    if (box.isEmpty()) return;
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    obj.position.x -= center.x;
+    obj.position.z -= center.z;
+    obj.position.y -= box.min.y;
+
+    const maxDim = Math.max(size.x, size.y, size.z) || 1;
+    grid.scale.setScalar(Math.max(size.x, size.z, maxDim * 0.5) * 1.6);
+    shadow.scale.set(Math.max(size.x, size.y * 0.35) * 1.5, Math.max(size.z, size.y * 0.35) * 1.5, 1);
+
+    const fov = (camera.fov * Math.PI) / 180;
+    const dist = (maxDim / (2 * Math.tan(fov / 2))) * 1.5;
+    home.target.set(0, size.y / 2, 0);
+    home.pos.copy(home.target).add(new THREE.Vector3(0.6, 0.3, 1).normalize().multiplyScalar(dist));
+    camera.near = dist / 200;
+    camera.far = dist * 200;
+    camera.updateProjectionMatrix();
+    resetView();
+  }
+
+  function resetView() {
+    camera.position.copy(home.pos);
+    controls.target.copy(home.target);
+    controls.update();
+    requestRender();
+  }
+
+  return {
+    load(glb) {
+      const token = ++loadToken;
+      return parse(glb).then((gltf) => {
+        // A newer load started, or the viewer was closed while we parsed.
+        if (disposed || token !== loadToken) {
+          disposeTree(gltf.scene);
+          return null;
+        }
+        clearModel();
+        model = gltf.scene;
+        // Posed meshes move away from their bind-pose bounds; never cull them.
+        model.traverse((o) => {
+          if ((o as THREE.SkinnedMesh).isSkinnedMesh) o.frustumCulled = false;
+        });
+        scene.add(model);
+        bindConstraints();
+        applyWireframe();
+        frame(model);
+
+        const stats: Stats = { meshes: 0, vertices: 0, triangles: 0 };
+        model.traverse((o) => {
+          const mesh = o as THREE.Mesh;
+          if (!mesh.isMesh) return;
+          stats.meshes++;
+          const pos = mesh.geometry.getAttribute("position");
+          stats.vertices += pos?.count ?? 0;
+          stats.triangles += (mesh.geometry.index?.count ?? pos?.count ?? 0) / 3;
+        });
+        report(true);
+        requestRender();
+        return stats;
+      });
+    },
+
+    async playClip(glb) {
+      if (!model) throw new Error("model is not loaded yet");
+      const token = ++playToken;
+      const gltf = await parse(glb); // clip files hold only bones: nothing to dispose
+      if (token !== playToken || !model) return; // a newer clip was picked meanwhile
+      const clip = gltf.animations[0];
+      if (!clip) throw new Error("clip file holds no animation");
+
+      if (!mixer) {
+        mixer = new THREE.AnimationMixer(model);
+        mixer.addEventListener("finished", () => {
+          playing = false;
+          report(true);
+          cb.finished();
+        });
+      }
+      if (action) {
+        const old = action.getClip();
+        action.stop();
+        mixer.uncacheAction(old, model);
+        mixer.uncacheClip(old);
+      }
+      mixer.timeScale = speed;
+      action = mixer.clipAction(clip);
+      action.setLoop(loopOn ? THREE.LoopRepeat : THREE.LoopOnce, Infinity);
+      action.clampWhenFinished = true;
+      action.reset().play();
+      clipDuration = clip.duration;
+      playing = true;
+      startLoop();
+      report(true);
+    },
+
+    setPlaying(on) {
+      if (!action || !mixer) return;
+      if (on) {
+        // A finished one-shot clip starts over; otherwise carry on from where it stopped.
+        if (!loopOn && action.time >= clipDuration - 1e-4) action.reset();
+        action.paused = false;
+        action.play();
+        playing = true;
+        startLoop();
+      } else {
+        playing = false;
+      }
+      report(true);
+    },
+
+    setSpeed(x) {
+      speed = x;
+      if (mixer) mixer.timeScale = x;
+    },
+
+    setLoop(on) {
+      loopOn = on;
+      action?.setLoop(on ? THREE.LoopRepeat : THREE.LoopOnce, Infinity);
+    },
+
+    seek(seconds) {
+      if (!action || !mixer) return;
+      action.paused = false;
+      action.time = THREE.MathUtils.clamp(seconds, 0, clipDuration);
+      mixer.update(0);
+      applyConstraints();
+      requestRender();
+      report(true);
+    },
+
+    bindPose() {
+      dropAnimation();
+      resetSkeleton();
+      report(true);
+      requestRender();
+    },
+
+    setConstraints(list) {
+      constraintList = list;
+      bindConstraints();
+    },
+
+    setWireframe(on) {
+      wireframe = on;
+      applyWireframe();
+      requestRender();
+    },
+    resetView,
+
+    dispose() {
+      disposed = true;
+      loadToken++;
+      if (raf) cancelAnimationFrame(raf);
+      if (animRaf) cancelAnimationFrame(animRaf);
+      ro.disconnect();
+      controls.dispose();
+      clearModel();
+      grid.geometry.dispose();
+      (grid.material as THREE.Material).dispose();
+      shadow.geometry.dispose();
+      (shadow.material as THREE.Material).dispose();
+      shadowTex.dispose();
+      envTex.dispose();
+      renderer.dispose();
+      renderer.forceContextLoss();
+      renderer.domElement.remove();
+    },
+  };
+}
+
+type Props = {
+  glb: ArrayBuffer;
+  constraints?: BoneConstraint[];
+  onPlayState?: (s: PlayState) => void;
+  /** A one-shot clip reached its end. */
+  onFinished?: () => void;
+};
+
+const ModelViewer = forwardRef<ViewerHandle, Props>(function ModelViewer(
+  { glb, constraints, onPlayState, onFinished },
+  ref,
+) {
+  const host = useRef<HTMLDivElement>(null);
+  const viewer = useRef<Viewer | null>(null);
+  const [wire, setWire] = useState(false);
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [error, setError] = useState("");
+
+  // Callbacks live in refs so the long-lived viewer always calls the latest ones.
+  const stateCb = useRef(onPlayState);
+  const finishedCb = useRef(onFinished);
+  stateCb.current = onPlayState;
+  finishedCb.current = onFinished;
+
+  // One viewer (one WebGL context) for the life of the component.
+  useEffect(() => {
+    const v = createViewer(host.current!, {
+      state: (s) => stateCb.current?.(s),
+      finished: () => finishedCb.current?.(),
+    });
+    viewer.current = v;
+    return () => {
+      v.dispose();
+      viewer.current = null;
+    };
+  }, []);
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      playClip: (g) => viewer.current?.playClip(g) ?? Promise.resolve(),
+      setPlaying: (on) => viewer.current?.setPlaying(on),
+      setSpeed: (x) => viewer.current?.setSpeed(x),
+      setLoop: (on) => viewer.current?.setLoop(on),
+      seek: (t) => viewer.current?.seek(t),
+      bindPose: () => viewer.current?.bindPose(),
+    }),
+    [],
+  );
+
+  useEffect(() => {
+    let live = true;
+    setError("");
+    viewer.current
+      ?.load(glb)
+      .then((s) => live && s && setStats(s))
+      .catch((e) => live && setError(String(e)));
+    return () => {
+      live = false;
+    };
+  }, [glb]);
+
+  useEffect(() => {
+    viewer.current?.setConstraints(constraints ?? []);
+  }, [constraints]);
+
+  useEffect(() => {
+    viewer.current?.setWireframe(wire);
+  }, [wire]);
+
+  return (
+    <div className="viewer-wrap">
+      <div className="viewer" ref={host} />
+      <div className="viewer-bar">
+        <button className="vb-btn" onClick={() => viewer.current?.resetView()}>
+          <RotateCcw size={14} /> Reset view
+        </button>
+        <label>
+          <input type="checkbox" checked={wire} onChange={(e) => setWire(e.target.checked)} /> wireframe
+        </label>
+        <span className="muted small">drag: rotate · wheel: zoom · right-drag: pan</span>
+        {stats && (
+          <span className="muted viewer-info">
+            {stats.meshes} mesh{stats.meshes === 1 ? "" : "es"} · {Math.round(stats.triangles).toLocaleString()} triangles
+          </span>
+        )}
+      </div>
+      {error && <p className="status small">Could not show model: {error}</p>}
+    </div>
+  );
+});
+
+export default ModelViewer;

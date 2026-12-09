@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+# src-tauri is its own workspace so `cargo test` at the root does not need
+# WebKit / Tauri system libraries.
+exclude = ["src-tauri"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"

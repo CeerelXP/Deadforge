@@ -1,0 +1,524 @@
+import { useEffect, useMemo, useState } from "react";
+import { invoke, useExternalEdits } from "../lib/edits";
+import { heroLabel, useHeroNames } from "../lib/heroes";
+import ColorPicker from "../components/ColorPicker";
+import ColorChangeWheel from "../components/ColorChangeWheel";
+import EffectPreview from "../components/EffectPreview";
+import GameTest from "../components/GameTest";
+import { applyRecolor, css, rgbToHsv, toHex, tweaked, type Recolor, type Rgb, type Tweak } from "../vfx/color";
+import type { ColorSlot } from "../types";
+
+type Row = { path: string; size: number; origin: string; hero: string | null; colors: number | null; error: string | null };
+type List = { heroes: string[]; detected: string[]; all_heroes: string[]; files: Row[] };
+/** A color slot and the particle file (the effect or one of its child effects) it is in. */
+type FileSlot = ColorSlot & { file: string };
+/** A recolor saved for packing: how many colors it changed, and how many could not be written. */
+type Saved = { path: string; changed: number; skipped: number; error: string | null; hidden?: boolean };
+
+const PAGE = 12;
+
+export default function VfxEditor({ active, epoch }: { active: boolean; epoch: number }) {
+  const [query, setQuery] = useState("");
+  const [list, setList] = useState<List>({ heroes: [], detected: [], all_heroes: [], files: [] });
+  const [loading, setLoading] = useState(false);
+  // The hero's own effects from the game VPK are added by default (like the Voicelines page).
+  const [withGame, setWithGame] = useState(true);
+  // Heroes picked by hand; null = the heroes found in the opened VPK.
+  const [heroPick, setHeroPick] = useState<string[] | null>(null);
+  // Files playing in the preview (the effect and its child effects) and the colors in all of them.
+  const [layerPaths, setLayerPaths] = useState<string[]>([]);
+  const [layerSlots, setLayerSlots] = useState<FileSlot[]>([]);
+  const [onlyColored, setOnlyColored] = useState(true);
+  const [view, setView] = useState<"edit" | "all">("edit");
+  const [page, setPage] = useState(0);
+  const [file, setFile] = useState<string | null>(null);
+  const [slots, setSlots] = useState<ColorSlot[]>([]);
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [raw, setRaw] = useState<string | null>(null);
+  const [found, setFound] = useState<string[] | null>(null);
+  // Recolors saved (kept by the app until packed), by file.
+  const [saved, setSaved] = useState<Map<string, Saved>>(new Map());
+  const [saveNote, setSaveNote] = useState<{ ok: boolean; text: string } | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  // How the colors change: shift sliders, or move everything to a picked color.
+  const [mode, setMode] = useState<"shift" | "pick">("shift");
+  const [t, setT] = useState<Tweak>({ hue: 0, sat: 1, val: 1 });
+  const [picked, setPicked] = useState<Rgb>([255, 80, 40]);
+  const [keepBrightness, setKeepBrightness] = useState(true);
+  const recolor: Recolor = mode === "shift" ? { mode: "shift", t } : { mode: "pick", color: picked, keepBrightness };
+
+  // Preview controls
+  const [playing, setPlaying] = useState(true);
+  const [restart, setRestart] = useState(0);
+  const [zoom, setZoom] = useState(1);
+  const [fxSize, setFxSize] = useState(200);
+  const [compare, setCompare] = useState(true);
+
+  async function open(path: string) {
+    setFile(path);
+    setBusy(true);
+    setErr(null);
+    setSlots([]);
+    setRaw(null);
+    setFound(null);
+    try {
+      setSlots(await invoke<ColorSlot[]>("vfx_scan", { path }));
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  // Auto import: whenever the tab is shown or the opened VPK changes, read the custom VPK's
+  // particle files (and with the box ticked, the game's particles of the same hero only).
+  useEffect(() => {
+    if (!active) return;
+    let stale = false;
+    setLoading(true);
+    invoke<List>("vfx_list", { includeGame: withGame, heroes: heroPick })
+      .then((l) => {
+        if (stale) return;
+        setList(l);
+        setErr(null);
+        setPage(0);
+        setFile((cur) => {
+          if (cur && l.files.some((r) => r.path === cur)) return cur;
+          // Your own recolorable effect first; else the hero's first game effect.
+          const first = l.files.find((r) => r.origin === "mod" && (r.colors ?? 0) > 0) ?? l.files.find((r) => r.origin !== "mod");
+          if (first) void open(first.path);
+          return first ? first.path : null;
+        });
+      })
+      .catch((e) => {
+        if (stale) return;
+        setList({ heroes: [], detected: [], all_heroes: [], files: [] });
+        setFile(null);
+        setSlots([]);
+        setErr(String(e));
+      })
+      .finally(() => !stale && setLoading(false));
+    return () => {
+      stale = true;
+    };
+  }, [active, epoch, withGame, heroPick]);
+
+  const heroNames = useHeroNames();
+  const loadSaved = () =>
+    invoke<Saved[]>("vfx_edits")
+      .then((l) => setSaved(new Map(l.map((x) => [x.path, x]))))
+      .catch(() => {});
+  useEffect(() => {
+    if (active) void loadSaved();
+  }, [active, epoch]);
+  useExternalEdits(() => void loadSaved());
+
+  /** Write the current recolor into these particle files (kept until packed). */
+  async function saveRecolor(paths: string[], what: string) {
+    setSaving(true);
+    setSaveNote(null);
+    try {
+      const r = await invoke<Saved[]>("vfx_apply", { paths, recolor });
+      const ok = r.filter((x) => !x.error && x.changed > 0);
+      const colors = ok.reduce((n, x) => n + x.changed, 0);
+      const skipped = r.reduce((n, x) => n + x.skipped, 0);
+      const bad = r.filter((x) => x.error);
+      setSaveNote({
+        ok: bad.length === 0,
+        text:
+          `${what}: ${colors} color(s) in ${ok.length} file(s) saved for packing.` +
+          (skipped ? ` ${skipped} color(s) could not be written and keep their old value.` : "") +
+          (bad.length ? ` ${bad.length} file(s) failed: ${bad[0].path.split("/").pop()}: ${bad[0].error}` : "") +
+          (ok.length ? " Pack it below or with Test in game." : ""),
+      });
+    } catch (e) {
+      setSaveNote({ ok: false, text: String(e) });
+    } finally {
+      setSaving(false);
+      void loadSaved();
+    }
+  }
+
+  /** Switch these effect files off in game (they load but draw nothing). */
+  async function hideFx(paths: string[], what: string) {
+    setSaving(true);
+    setSaveNote(null);
+    try {
+      const r = await invoke<Saved[]>("vfx_hide", { paths });
+      const ok = r.filter((x) => x.hidden);
+      const bad = r.filter((x) => x.error);
+      setSaveNote({
+        ok: bad.length === 0 && ok.length > 0,
+        text: ok.length
+          ? `${what}: ${ok.length} file(s) hidden. They won't show in game once packed (Undo brings them back).` +
+            (bad.length ? ` ${bad.length} failed: ${bad[0].path.split("/").pop()}: ${bad[0].error}` : "")
+          : bad.length
+            ? `Could not hide: ${bad[0].error}`
+            : "Nothing to hide: these files emit no particles of their own.",
+      });
+    } catch (e) {
+      setSaveNote({ ok: false, text: String(e) });
+    } finally {
+      setSaving(false);
+      void loadSaved();
+    }
+  }
+
+  async function revert(paths: string[] | null) {
+    await invoke("vfx_revert", { paths });
+    setSaveNote(null);
+    void loadSaved();
+  }
+
+  // A new VPK: go back to the heroes found in it.
+  useEffect(() => setHeroPick(null), [epoch]);
+
+  // Colors of every file in the preview (child effects too), for the wheel and the table.
+  useEffect(() => {
+    let stale = false;
+    Promise.all(
+      layerPaths.map((p) =>
+        invoke<ColorSlot[]>("vfx_scan", { path: p })
+          .then((ss) => ss.map((x) => ({ ...x, file: p })))
+          .catch(() => [] as FileSlot[]),
+      ),
+    ).then((all) => !stale && setLayerSlots(all.flat()));
+    return () => {
+      stale = true;
+    };
+  }, [layerPaths]);
+
+  const files = list.files;
+  const mineRows = files.filter((f) => f.origin === "mod");
+  const mine = mineRows.length;
+  const withColors = mineRows.filter((f) => (f.colors ?? 0) > 0).length;
+  const unreadable = mineRows.filter((f) => f.error);
+  // If the scan found no colors anywhere, hiding "files without colors" would hide everything.
+  const hideEmpty = onlyColored && withColors > 0;
+
+  const shown = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return files.filter((f) => (!q || f.path.toLowerCase().includes(q)) && (!hideEmpty || f.origin !== "mod" || (f.colors ?? 0) > 0));
+  }, [files, query, hideEmpty]);
+
+  const pages = Math.max(1, Math.ceil(shown.length / PAGE));
+  const tiles = shown.slice(page * PAGE, page * PAGE + PAGE);
+
+  const [thumbRecolor, setThumbRecolor] = useState<Recolor>(recolor);
+  const recolorKey = JSON.stringify(recolor);
+  useEffect(() => {
+    const id = setTimeout(() => setThumbRecolor(JSON.parse(recolorKey)), 250);
+    return () => clearTimeout(id);
+  }, [recolorKey]);
+
+  const changed = mode === "pick" || t.hue !== 0 || t.sat !== 1 || t.val !== 1;
+
+  const here = layerPaths.length ? layerPaths : file ? [file] : [];
+  const savedHere = here.filter((p) => saved.has(p)).length;
+  const hiddenHere = here.length > 0 && here.every((p) => saved.get(p)?.hidden || !saved.has(p)) && here.some((p) => saved.get(p)?.hidden);
+  const tableSlots: FileSlot[] = layerSlots.length > 0 ? layerSlots : slots.map((x) => ({ ...x, file: file ?? "" }));
+
+  // Slider tracks show what the effect's main color becomes at each point of the slider.
+  const tracks = (() => {
+    const base = layerSlots.length
+      ? layerSlots.map((x) => x.rgb as Rgb).reduce((a, b) => {
+          const [, sa, va] = rgbToHsv(a), [, sb, vb] = rgbToHsv(b);
+          return sb * vb > sa * va ? b : a;
+        })
+      : ([255, 80, 40] as Rgb);
+    const css = (f: (p: number) => Rgb, n = 13) =>
+      `linear-gradient(90deg, ${Array.from({ length: n }, (_, i) => toHex(f(i / (n - 1)))).join(", ")})`;
+    return {
+      hue: css((p) => tweaked(base, { hue: -180 + 360 * p, sat: t.sat, val: t.val })),
+      sat: css((p) => tweaked(base, { hue: t.hue, sat: 2 * p, val: t.val }), 7),
+      val: css((p) => tweaked(base, { hue: t.hue, sat: t.sat, val: 2 * p }), 7),
+    };
+  })();
+
+  const controls = (
+    <div className="vfx-card">
+      <div className="step-head"><span className="step-n">2</span> Choose the new colors</div>
+      <div className="vfx-colors-row">
+      <div className="vfx-colors-left">
+      <div className="vfx-modes">
+        <button className={mode === "shift" ? "on" : ""} onClick={() => setMode("shift")}>Shift all colors</button>
+        <button className={mode === "pick" ? "on" : ""} onClick={() => setMode("pick")}>Make it one color</button>
+      </div>
+      {mode === "shift" ? (
+        <div className="vfx-tweak">
+          <label>
+            <span>Hue <b>{t.hue > 0 ? "+" : ""}{t.hue}°</b></span>
+            <input className="grad-range" style={{ background: tracks.hue }} type="range" min={-180} max={180} value={t.hue} onChange={(e) => setT({ ...t, hue: +e.target.value })} onDoubleClick={() => setT({ ...t, hue: 0 })} />
+          </label>
+          <label>
+            <span>Saturation <b>×{t.sat.toFixed(2)}</b></span>
+            <input className="grad-range" style={{ background: tracks.sat }} type="range" min={0} max={2} step={0.05} value={t.sat} onChange={(e) => setT({ ...t, sat: +e.target.value })} onDoubleClick={() => setT({ ...t, sat: 1 })} />
+          </label>
+          <label>
+            <span>Brightness <b>×{t.val.toFixed(2)}</b></span>
+            <input className="grad-range" style={{ background: tracks.val }} type="range" min={0} max={2} step={0.05} value={t.val} onChange={(e) => setT({ ...t, val: +e.target.value })} onDoubleClick={() => setT({ ...t, val: 1 })} />
+          </label>
+          <button disabled={!changed} onClick={() => setT({ hue: 0, sat: 1, val: 1 })}>Reset</button>
+        </div>
+      ) : (
+        <div className="vfx-pick">
+          <ColorPicker value={picked} onChange={setPicked} />
+          <label className="vfx-check">
+            <input type="checkbox" checked={keepBrightness} onChange={(e) => setKeepBrightness(e.target.checked)} /> keep each color's own brightness (looks more natural)
+          </label>
+        </div>
+      )}
+      </div>
+      {view === "edit" && layerSlots.length > 0 && (
+        <div className="vfx-wheel">
+          <ColorChangeWheel
+            colors={layerSlots.map((x) => x.rgb as Rgb)}
+            recolor={recolor}
+            size={170}
+            onHue={mode === "shift" ? (hue) => setT({ ...t, hue }) : undefined}
+          />
+        </div>
+      )}
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="vfx">
+      <aside className="vfx-list">
+        <div className="step-head"><span className="step-n">1</span> Pick an effect</div>
+        <input placeholder="Search effects" value={query} onChange={(e) => (setQuery(e.target.value), setPage(0))} />
+        {withGame && (
+          <div className="vfx-heroes">
+            <span className="muted small">Hero:</span>
+            {list.heroes.map((h) => (
+              <button key={h} className="chip on" title="Remove this hero" onClick={() => setHeroPick(list.heroes.filter((x) => x !== h))}>
+                {heroLabel(h, heroNames)} ×
+              </button>
+            ))}
+            <select className="chip-add" value="" onChange={(e) => e.target.value && setHeroPick([...list.heroes, e.target.value])}>
+              <option value="">+ hero</option>
+              {list.all_heroes
+                .filter((h) => !list.heroes.includes(h))
+                .map((h) => (
+                  <option key={h} value={h}>{heroLabel(h, heroNames)}</option>
+                ))}
+            </select>
+            {heroPick && (
+              <button className="chip" title="Back to the heroes found in your VPK" onClick={() => setHeroPick(null)}>reset</button>
+            )}
+          </div>
+        )}
+        <div className="muted vfx-count">
+          {loading
+            ? "Reading particle files…"
+            : `${shown.length} effect${shown.length === 1 ? "" : "s"}${mine ? ` · ${mine} from your mod` : ""}${saved.size ? ` · ${saved.size} saved` : ""}`}
+        </div>
+        {!loading && mine > 0 && withColors === 0 && (
+          <p className="vfx-err vfx-note">
+            {unreadable.length > 0
+              ? `${unreadable.length} of ${mine} could not be read: ${unreadable[0].error}`
+              : "Your mod's files were read but no colors were found in them."}
+          </p>
+        )}
+        <ul>
+          {shown.slice(0, 800).map((f) => (
+            <li key={f.path}>
+              <button
+                className={"vfx-file" + (f.path === file ? " active" : "")}
+                onClick={() => (void open(f.path), setView("edit"))}
+                title={f.path}
+              >
+                <span className="vfx-file-name">{prettyName(f.path)}</span>
+                {saved.has(f.path) && <span className="tag ok">saved</span>}
+                {f.origin === "mod" && <span className="tag">mod</span>}
+                {f.error && <span className="tag bad" title={f.error}>!</span>}
+              </button>
+            </li>
+          ))}
+        </ul>
+        <details className="vfx-options">
+          <summary>List options</summary>
+          <label className="vfx-check"><input type="checkbox" checked={withGame} onChange={(e) => setWithGame(e.target.checked)} /> include the hero's effects from the game</label>
+          <label className="vfx-check"><input type="checkbox" checked={onlyColored} onChange={(e) => setOnlyColored(e.target.checked)} /> hide my mod's files without colors</label>
+        </details>
+      </aside>
+
+      <section className="vfx-main">
+        <div className="vfx-tabs">
+          <button className={view === "edit" ? "on" : ""} onClick={() => setView("edit")}>Edit one effect</button>
+          <button className={view === "all" ? "on" : ""} onClick={() => setView("all")} disabled={shown.length === 0}>
+            Browse all ({shown.length})
+          </button>
+        </div>
+
+        {view === "edit" && (
+          <>
+            {!file && !loading && !err && (
+              <p className="muted">
+                {mine === 0 ? "No effects to show yet. Open \"List options\" on the left and include the hero's effects from the game." : "Pick an effect on the left."}
+              </p>
+            )}
+            {err && <p className="vfx-err">{err}</p>}
+
+            {file && (
+              <>
+                <div className="vfx-head">
+                  <h2>{prettyName(file)}</h2>
+                  <span className="muted small" title={file}>{file.split("/").slice(0, -1).join("/")}</span>
+                  {layerPaths.length > 1 && <span className="tag">{layerPaths.length - 1} child effects</span>}
+                  {savedHere > 0 && <span className="tag ok">recolor saved</span>}
+                </div>
+
+                <div className="vfx-card">
+                  <div className="vfx-bar">
+                    <button onClick={() => setPlaying((p) => !p)}>{playing ? "❚❚ Pause" : "▶ Play"}</button>
+                    <button onClick={() => setRestart((n) => n + 1)}>↻ Restart</button>
+                    <span className="seg">
+                      <button className={compare ? "on" : ""} onClick={() => setCompare(true)}>Before | after</button>
+                      <button className={!compare ? "on" : ""} onClick={() => setCompare(false)}>After only</button>
+                    </span>
+                    <label className="vfx-check">Zoom <input type="range" min={0.4} max={3} step={0.1} value={zoom} onChange={(e) => setZoom(+e.target.value)} /></label>
+                    <label className="vfx-check" title="Some effects get their size or length from the game when they play (an ability's radius, a beam's length). The preview has to guess it.">
+                      Size <input type="range" min={25} max={800} step={25} value={fxSize} onChange={(e) => setFxSize(+e.target.value)} />
+                    </label>
+                  </div>
+                  <div className="vfx-stage-row" title="Drag to look around, double-click to reset the view">
+                    <EffectPreview
+                      gl
+                      path={file}
+                      recolor={recolor}
+                      width={640}
+                      height={340}
+                      compare={compare}
+                      zoom={zoom}
+                      size={fxSize}
+                      playing={playing && active}
+                      restart={restart}
+                      onFound={(f) => setFound(f)}
+                      onLayers={setLayerPaths}
+                    />
+                  </div>
+                </div>
+
+                {controls}
+
+                <div className="vfx-pair">
+                <div className="vfx-card">
+                  <div className="step-head"><span className="step-n">3</span> Save the recolor</div>
+                  <div className="vfx-save">
+                    <button className="primary" disabled={saving || !changed || here.length === 0} onClick={() => saveRecolor(here, "This effect")}>
+                      Save to this effect
+                    </button>
+                    <button disabled={saving || !changed || shown.length === 0} onClick={() => saveRecolor([...new Set([...shown.map((f) => f.path), ...here])], "All effects in the list")}>
+                      Save to all {shown.length} in the list
+                    </button>
+                    <button
+                      className="danger-btn"
+                      disabled={saving || here.length === 0}
+                      title="Make this effect (and its child effects) invisible in game"
+                      onClick={() => hideFx(here, "This effect")}
+                    >
+                      {hiddenHere ? "Hidden in game ✓" : "Hide in game"}
+                    </button>
+                    {savedHere > 0 && <button onClick={() => revert(here)}>Undo for this effect</button>}
+                    {saved.size > 0 && <button onClick={() => revert(null)}>Undo all ({saved.size})</button>}
+                  </div>
+                  <p className="muted small">
+                    {!changed
+                      ? "Move a slider or pick a color first."
+                      : saved.size
+                        ? `${saved.size} effect file${saved.size === 1 ? "" : "s"} saved, waiting to be packed.`
+                        : "Nothing saved yet. The preview alone does not change the game."}
+                  </p>
+                  {saveNote && <p className={"small " + (saveNote.ok ? "ok-text" : "vfx-err")}>{saveNote.text}</p>}
+                </div>
+
+                <div className="vfx-card">
+                  <div className="step-head"><span className="step-n">4</span> Try it in the game</div>
+                  <GameTest refresh={saved.size} bare />
+                </div>
+                </div>
+
+                <details className="vfx-card vfx-more">
+                  <summary>Colors in this effect ({tableSlots.length})</summary>
+                  {tableSlots.length === 0 ? (
+                    <p className="muted small">{busy ? "Reading…" : "No colors found in this effect."}</p>
+                  ) : (
+                    <table className="vfx-table">
+                      <thead><tr><th>Now</th><th>After</th><th>Where</th></tr></thead>
+                      <tbody>
+                        {tableSlots.map((x) => {
+                          const after = applyRecolor(x.rgb, recolor);
+                          return (
+                            <tr key={x.file + x.path}>
+                              <td><span className="swatch" style={{ background: css(x.rgb) }} /> {toHex(x.rgb)}</td>
+                              <td><span className="swatch" style={{ background: css(after) }} /> {toHex(after)}</td>
+                              <td className="muted" title={x.file + " : " + x.path}>
+                                {x.file !== file ? prettyName(x.file) + " · " : ""}
+                                {(x.class ?? "").replace(/^C_(INIT|OP)_/, "")} {x.field.replace(/^m_/, "")}
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  )}
+                </details>
+
+                <details className="vfx-card vfx-more">
+                  <summary>About the preview</summary>
+                  <p className="muted small">
+                    The preview plays the effect from the game's own settings (textures, color gradients, size and fade curves, trails, beams, lights and ground decals) and draws it close to the game. It is not the game's renderer: models and heat distortion are left out, and sizes the game sets while playing are guessed (the Size slider).
+                    {found && found.length > 0 ? ` In this effect: ${found.join(", ")}.` : ""}
+                  </p>
+                  <button onClick={() => (raw == null ? invoke<string>("vfx_raw", { path: file }).then(setRaw).catch((e) => setRaw(String(e))) : setRaw(null))}>
+                    {raw == null ? "Show raw data" : "Hide raw data"}
+                  </button>
+                  {raw != null && <pre className="vfx-raw">{raw}</pre>}
+                </details>
+              </>
+            )}
+          </>
+        )}
+
+        {view === "all" && (
+          <>
+            {controls}
+            <div className="vfx-pager">
+              <button disabled={page === 0} onClick={() => setPage(page - 1)}>‹ Prev</button>
+              <span className="muted small">page {page + 1} of {pages}</span>
+              <button disabled={page + 1 >= pages} onClick={() => setPage(page + 1)}>Next ›</button>
+              <span className="muted small">Hover a picture to play it, click to edit it.</span>
+            </div>
+            <div className="vfx-grid">
+              {tiles.map((f) => (
+                <Tile key={f.path} path={f.path} recolor={thumbRecolor} saved={saved.has(f.path)} onOpen={() => (void open(f.path), setView("edit"))} />
+              ))}
+            </div>
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
+
+/** A file name people can read: no folder, no extension, underscores as spaces. */
+function prettyName(p: string) {
+  return (p.split("/").pop() ?? p).replace(/\.vpcf_c$/, "").replace(/_/g, " ");
+}
+
+/** One effect in the gallery: a still picture that plays while the mouse is on it. */
+function Tile({ path, recolor, saved, onOpen }: { path: string; recolor: Recolor; saved: boolean; onOpen: () => void }) {
+  const [hover, setHover] = useState(false);
+  return (
+    <button className="vfx-tile" onClick={onOpen} title={path} onMouseEnter={() => setHover(true)} onMouseLeave={() => setHover(false)}>
+      <EffectPreview path={path} recolor={recolor} width={200} height={140} playing={hover} maxFps={hover ? 30 : 10} posterTime={0.6} />
+      <span>
+        {prettyName(path)} {saved && <span className="tag ok">saved</span>}
+      </span>
+    </button>
+  );
+}

@@ -1,0 +1,128 @@
+/* Motion and responsive layer. Loaded last; everything here is switched off by the
+   "Reduce motion" setting (html.reduce-motion) and by the OS preference. */
+
+:root {
+  --ease-out: cubic-bezier(.22, 1, .36, 1);
+  --ease-spring: cubic-bezier(.34, 1.56, .64, 1);
+  --t-fast: .14s;
+  --t-med: .26s;
+}
+
+/* ---------- sidebar: a pill that glides to the active page ---------- */
+.sidebar { position: relative; }
+.nav { position: relative; z-index: 1; transition: background-color var(--t-fast), color var(--t-fast); }
+.nav.active { background: transparent !important; }
+.nav-pill {
+  position: absolute; left: 10px; right: 10px; z-index: 0; border-radius: 8px;
+  background: var(--sel);
+  box-shadow: 0 0 0 1px rgba(var(--accent-rgb), .18) inset, 0 4px 18px -8px rgba(var(--accent-rgb), .6);
+  transition: top .32s var(--ease-out), height .32s var(--ease-out), opacity .2s;
+  pointer-events: none;
+}
+.nav-pill::before {
+  content: ""; position: absolute; left: -10px; top: 8px; bottom: 8px; width: 3px; border-radius: 0 3px 3px 0; background: var(--accent);
+}
+.nav .nav-icon { transition: transform .3s var(--ease-spring), color var(--t-fast); }
+.nav:hover:not(:disabled) .nav-icon { transform: translateX(2px) scale(1.08); }
+.nav.active .nav-icon { transform: scale(1.1); }
+
+/* ---------- pages: soft rise, and their parts arrive one after another ---------- */
+.page:not([hidden]) { animation: df-page .32s var(--ease-out) both; }
+@keyframes df-page { from { opacity: 0; transform: translateY(8px); filter: blur(2px); } to { opacity: 1; transform: none; filter: none; } }
+
+:is(.tiles, .stats, .lib-grid, .img-grid, .vfx-grid, .vw-texgrid, .fgrid, .ex2-texgrid) > * { animation: df-rise .36s var(--ease-out) both; }
+:is(.tiles, .stats, .lib-grid, .img-grid, .vfx-grid, .vw-texgrid) > :nth-child(2) { animation-delay: .03s; }
+:is(.tiles, .stats, .lib-grid, .img-grid, .vfx-grid, .vw-texgrid) > :nth-child(3) { animation-delay: .06s; }
+:is(.tiles, .stats, .lib-grid, .img-grid, .vfx-grid, .vw-texgrid) > :nth-child(4) { animation-delay: .09s; }
+:is(.tiles, .stats, .lib-grid, .img-grid, .vfx-grid, .vw-texgrid) > :nth-child(5) { animation-delay: .12s; }
+:is(.tiles, .stats, .lib-grid, .img-grid, .vfx-grid, .vw-texgrid) > :nth-child(6) { animation-delay: .15s; }
+:is(.tiles, .stats, .lib-grid, .img-grid, .vfx-grid, .vw-texgrid) > :nth-child(7) { animation-delay: .18s; }
+:is(.tiles, .stats, .lib-grid, .img-grid, .vfx-grid, .vw-texgrid) > :nth-child(n+8) { animation-delay: .21s; }
+@keyframes df-rise { from { opacity: 0; transform: translateY(10px) scale(.985); } to { opacity: 1; transform: none; } }
+@keyframes df-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes df-pop { from { opacity: 0; transform: translateY(6px) scale(.97); } to { opacity: 1; transform: none; } }
+
+/* ---------- cards lift under the cursor ---------- */
+:is(.tile, .mod-card, .stat, .vfx-card, .img-tile, .vfx-tile, .alpha-card) {
+  transition: transform .28s var(--ease-out), box-shadow .28s var(--ease-out), border-color .2s, background-color .2s;
+}
+:is(.tile, .mod-card, .img-tile, .vfx-tile):hover { transform: translateY(-3px); box-shadow: 0 14px 34px -14px rgba(0, 0, 0, .7), 0 0 0 1px rgba(var(--accent-rgb), .22); }
+:is(.tile, .mod-card, .img-tile, .vfx-tile):active { transform: translateY(-1px) scale(.99); transition-duration: .1s; }
+.mod-card.off:hover { transform: translateY(-1px); }
+.mod-thumb { overflow: hidden; }
+.mod-thumb img, .img-thumb img, .vw-thumb img { transition: transform .5s var(--ease-out), filter .3s; }
+.mod-card:hover .mod-thumb img, .img-tile:hover .img-thumb img { transform: scale(1.05); }
+.tile-icon { transition: transform .35s var(--ease-spring), background-color .2s; }
+.tile:hover .tile-icon { transform: rotate(-6deg) scale(1.08); }
+
+/* ---------- lists: rows and tree nodes ---------- */
+:is(.row, .vo-row, .tnode, .vfx-file, .snd-row, .recent-row, .vw-clip, .ex-row) { transition: background-color var(--t-fast), color var(--t-fast); }
+.chev { transition: transform .22s var(--ease-out) !important; }
+.files > .row, .ex-list > *, .recent > * { animation: df-fade .2s ease-out both; }
+
+/* ---------- buttons, chips, switches ---------- */
+button { transition: background-color .15s, color .15s, border-color .15s, box-shadow .2s, transform .35s var(--ease-spring); }
+button.primary:hover:not(:disabled) { transform: translateY(-1px); }
+button.primary:active:not(:disabled) { transform: scale(.96); transition-duration: .08s; }
+:is(.chip, .kchip, .seg button, .vfx-tabs button, .vw-tabs button) { transition: background-color .15s, color .15s, border-color .15s, transform .3s var(--ease-spring); }
+.switch, .switch::after, .switch::before { transition: background-color .2s, transform .3s var(--ease-spring), left .3s var(--ease-spring) !important; }
+input, select, textarea, .search-box { transition: border-color .15s, box-shadow .2s, background-color .15s; }
+:is(input, select, textarea):focus { box-shadow: 0 0 0 3px rgba(var(--accent-rgb), .18); }
+
+/* ---------- messages arrive instead of snapping in ---------- */
+:is(.status, .vo-msg, .vfx-note, .fx-msg, .vw-msg, .anim-note, .save-gate, .banner, .empty-card, .ok-text) { animation: df-pop .28s var(--ease-out) both; }
+.edit-bar { animation: df-drop .4s var(--ease-out) both; transition: border-color .25s, box-shadow .25s; }
+.edit-bar.dirty { box-shadow: 0 6px 24px rgba(0, 0, 0, .35), 0 0 0 3px rgba(245, 165, 36, .12); }
+.edit-bar.dirty .edit-dot { animation: df-pulse 1.6s ease-in-out infinite; }
+@keyframes df-drop { from { opacity: 0; transform: translateY(-10px); } to { opacity: 1; transform: none; } }
+@keyframes df-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(245, 165, 36, .55); } 50% { box-shadow: 0 0 0 5px rgba(245, 165, 36, 0); } }
+.edit-toast { animation: df-toast .34s var(--ease-spring) both; }
+@keyframes df-toast { from { opacity: 0; transform: translate(-50%, 12px) scale(.96); } to { opacity: 1; transform: translate(-50%, 0); } }
+.dot.on { animation: df-pulse-ok 2.4s ease-in-out infinite; }
+@keyframes df-pulse-ok { 0%, 100% { box-shadow: 0 0 0 0 rgba(127, 212, 154, .5); } 50% { box-shadow: 0 0 0 4px rgba(127, 212, 154, 0); } }
+
+/* Something is loading: a soft shimmer on placeholders that say so. */
+.pv-none, .details-empty, .vw-pad { position: relative; overflow: hidden; }
+.loading-shimmer::after, .vw-tex:empty::after {
+  content: ""; position: absolute; inset: 0;
+  background: linear-gradient(100deg, transparent 30%, rgba(255, 255, 255, .05) 50%, transparent 70%);
+  background-size: 200% 100%; animation: df-shimmer 1.3s linear infinite;
+}
+@keyframes df-shimmer { from { background-position: 200% 0; } to { background-position: -200% 0; } }
+
+/* Lightbox and dialogs scale in. */
+:is(.vw-lightbox, .welcome-card, .tour-card) { animation: df-pop .3s var(--ease-out) both; }
+
+/* Smooth scrolling and nicer scrollbars. */
+:is(.content, .files, .tree, .list, .vfx-list, .ex-list, .snd-tree, .img-grid) { scroll-behavior: smooth; }
+::-webkit-scrollbar { width: 10px; height: 10px; }
+::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .08); border-radius: 999px; border: 3px solid transparent; background-clip: padding-box; transition: background-color .2s; }
+::-webkit-scrollbar-thumb:hover { background-color: rgba(var(--accent-rgb), .45); }
+::-webkit-scrollbar-track { background: transparent; }
+
+/* ---------- responsive: narrow windows ---------- */
+.sidebar { transition: width .3s var(--ease-out), padding .3s var(--ease-out); }
+@media (max-width: 1000px) {
+  .sidebar { width: 60px !important; padding: 12px 8px !important; overflow: hidden; }
+  .sidebar .brand span, .sidebar .nav-label, .sidebar .nav-hint, .side-foot-name, .side-foot .small { display: none; }
+  .sidebar .brand { justify-content: center; padding: 4px 0 12px; }
+  .sidebar .nav { align-items: center; justify-content: center; padding: 9px 0; }
+  .nav-pill { left: 8px; right: 8px; }
+  .nav-pill::before { left: -8px; }
+  .side-foot { padding: 8px 0 !important; display: flex; justify-content: center; }
+  .side-foot-title { font-size: 0; gap: 0; }
+  .home-cols, .panes { grid-template-columns: 1fr !important; }
+}
+@media (max-width: 760px) {
+  .stats { grid-template-columns: 1fr !important; }
+  .tiles, .lib-grid { grid-template-columns: 1fr !important; }
+  .edit-bar { right: 8px; top: 6px; }
+}
+
+/* ---------- reduce motion: the setting and the OS preference ---------- */
+html.reduce-motion *, html.reduce-motion *::before, html.reduce-motion *::after {
+  animation: none !important; transition: none !important; scroll-behavior: auto !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; scroll-behavior: auto !important; }
+}
