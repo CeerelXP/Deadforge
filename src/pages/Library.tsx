@@ -1,7 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { Download, FolderOpen, ImagePlus, Package, Pencil, Play, RefreshCw, Sparkles, X } from "lucide-react";
+import { Download, ExternalLink, FileArchive, FolderOpen, FolderOutput, FolderSearch, ImagePlus, MoreHorizontal, Package, PackagePlus, Pencil, Play, Power, RefreshCw, Search, Sparkles, X } from "lucide-react";
+import { openMenu, type MenuItem } from "../components/ContextMenu";
+import { MOD_SITES, openSite } from "../components/SideTools";
+import { safeName, toFolder, toVpk, type VpkOut } from "../lib/extract";
+import { pushStep } from "../lib/undo";
+
 import { fmtSize } from "../components/fileTypes";
 
 type Pak = { id: string; enabled: boolean; name: string; bytes: number; modified: number };
@@ -80,6 +85,7 @@ export default function Library({ active, openVpk }: { active: boolean; openVpk:
   const [editing, setEditing] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
+  const [find, setFind] = useState("");
   const [starting, setStarting] = useState(false);
 
   const scan = () => {
@@ -132,24 +138,57 @@ export default function Library({ active, openVpk }: { active: boolean; openVpk:
       setBusy(null);
     }
   }
+  /** Unpack a mod, files and all, into a folder named after it. */
+  const extract = (p: Pak, title: string) =>
+    toFolder((outDir) =>
+      invoke<{ path: string; files: number }>("library_extract", { dir: info!.dir, id: p.id, outDir, name: safeName(title || p.name.replace(/_dir\.vpk$/i, "")) }).then(
+        (r) => `Extracted ${r.files.toLocaleString()} files to ${r.path}`,
+      ),
+    );
+  const menuFor = (e: React.MouseEvent, p: Pak, title: string) => {
+    if (!info?.dir) return;
+    const items: MenuItem[] = [
+      { title: title || p.name },
+      { label: "Open in Deadforge", icon: FolderOpen, run: () => openVpk(pathOf(p)) },
+      { label: "Extract…", icon: FolderOutput, run: () => void extract(p, title) },
+      { label: "Extract to VPK…", icon: PackagePlus, run: () => void toVpk(title || p.name, (output) => invoke<VpkOut>("library_vpk", { dir: info.dir, id: p.id, output })) },
+      { label: "Export for Mod Manager (.zip)…", icon: FileArchive, run: () => void exportZip(p, title) },
+      "line",
+      { label: p.enabled ? "Turn off" : "Turn on", icon: Power, run: () => void toggle(p) },
+      { label: "Edit name and details", icon: Pencil, run: () => setEditing(p.id) },
+      { label: "Show in Explorer", icon: FolderSearch, run: () => void invoke("library_reveal", { dir: info.dir, id: p.id }).catch((er) => setErr(String(er))) },
+    ];
+    openMenu(e, items);
+  };
+  const flip = useRef<(id: string, enable: boolean) => Promise<string | null>>(async () => null);
   const toggle = async (p: Pak) => {
-    setBusy(p.id);
+    const id = await flip.current(p.id, !p.enabled);
+    if (!id) return;
+    // Ctrl+Z puts the mod back the way it was.
+    let now = id;
+    const turn = (on: boolean) => void flip.current(now, on).then((x) => x && (now = x));
+    pushStep({ label: p.enabled ? "turn a mod off" : "turn a mod on", owner: flip, undo: () => turn(p.enabled), redo: () => turn(!p.enabled) });
+  };
+  flip.current = async (was: string, enable: boolean) => {
+    setBusy(was);
     setErr(null);
     try {
-      const id = await invoke<string>("library_toggle", { dir: info?.dir, id: p.id, enable: !p.enabled });
+      const id = await invoke<string>("library_toggle", { dir: info?.dir, id: was, enable });
       // The file moved: its name and thumbnail move with it.
       setMeta((m) => {
         const next = { ...m };
-        if (next[p.id]) {
-          next[id] = next[p.id];
-          delete next[p.id];
+        if (next[was] && id !== was) {
+          next[id] = next[was];
+          delete next[was];
         }
         saveMeta(next);
         return next;
       });
       scan();
+      return id;
     } catch (e) {
       setErr(String(e));
+      return null;
     } finally {
       setBusy(null);
     }
@@ -162,10 +201,12 @@ export default function Library({ active, openVpk }: { active: boolean; openVpk:
       return next;
     });
 
-  const paks = info?.paks ?? [];
-  const newest = paks.find((p) => p.enabled);
+  const all = info?.paks ?? [];
+  const q = find.trim().toLowerCase();
+  const paks = q ? all.filter((p) => `${meta[p.id]?.title ?? ""} ${meta[p.id]?.author ?? ""} ${p.name}`.toLowerCase().includes(q)) : all;
+  const newest = all.find((p) => p.enabled);
   const pathOf = (p: Pak) => `${info?.dir}\\${p.id.replace("/", "\\")}`;
-  const on = paks.filter((p) => p.enabled).length;
+  const on = all.filter((p) => p.enabled).length;
 
   return (
     <div className="library">
@@ -173,11 +214,22 @@ export default function Library({ active, openVpk }: { active: boolean; openVpk:
         <div>
           <h1>Mod Library</h1>
           <p className="muted">
-            Every mod in your game's addons folder, newest first. The switch turns a mod on or off for the game. Names, thumbnails, authors
+            Every mod in your game's addons folder, newest first. The switch turns a mod on or off for the game. Right click a mod to extract it. Names, thumbnails, authors
             and licenses are only shown here: the files keep their names.
           </p>
         </div>
         <div className="lib-head-actions">
+          <label className="search-box lib-find">
+            <Search size={14} />
+            <input placeholder="Find a mod" value={find} onChange={(e) => setFind(e.target.value)} />
+          </label>
+          <button
+            className="lib-more"
+            title="Sites with mods to download"
+            onClick={(e) => openMenu(e, [{ title: "Looking for mods?" }, ...MOD_SITES.map((s) => ({ label: `${s.name} (${s.url})`, icon: ExternalLink, run: () => void openSite(s.id) }))])}
+          >
+            <ExternalLink size={14} /> Looking for mods?
+          </button>
           <button onClick={scan}>
             <RefreshCw size={14} /> Refresh
           </button>
@@ -209,11 +261,11 @@ export default function Library({ active, openVpk }: { active: boolean; openVpk:
       )}
       {info?.dir && (
         <div className="muted small">
-          <span className="mono">{info.dir}</span> · {on} on, {paks.length - on} off. Turned-off mods wait in the <span className="mono">_disabled</span> folder
+          <span className="mono">{info.dir}</span> · {on} on, {all.length - on} off. Turned-off mods wait in the <span className="mono">_disabled</span> folder
           inside addons, so the game skips them.
         </div>
       )}
-      {info?.dir && paks.length === 0 && <p className="muted">No mods in the addons folder yet. Use Test in game on any page to add one.</p>}
+      {info?.dir && all.length === 0 && <p className="muted">No mods in the addons folder yet. Use Test in game on any page to add one.</p>}
 
       <div className="lib-grid">
         {paks.map((p) => {
@@ -230,7 +282,8 @@ export default function Library({ active, openVpk }: { active: boolean; openVpk:
               onToggle={() => toggle(p)}
               busy={busy === p.id}
               onOpen={() => openVpk(pathOf(p))}
-              onExport={() => exportZip(p, m.title)}
+              onExtract={() => void extract(p, m.title)}
+              onMenu={(e) => menuFor(e, p, m.title)}
               onError={setErr}
             />
           );
@@ -248,7 +301,8 @@ function ModCard({
   onEdit,
   onChange,
   onOpen,
-  onExport,
+  onExtract,
+  onMenu,
   onError,
   onToggle,
   busy,
@@ -260,7 +314,8 @@ function ModCard({
   onEdit: () => void;
   onChange: (p: Partial<ModMeta>) => void;
   onOpen: () => void;
-  onExport: () => void;
+  onExtract: () => void;
+  onMenu: (e: React.MouseEvent) => void;
   onError: (e: string) => void;
   onToggle: () => void;
   busy: boolean;
@@ -269,7 +324,7 @@ function ModCard({
   const pick = () => file.current?.click();
   const custom = meta.license && !LICENSES.includes(meta.license);
   return (
-    <div className={"mod-card" + (newest ? " newest" : "") + (pak.enabled ? "" : " off")}>
+    <div className={"mod-card" + (newest ? " newest" : "") + (pak.enabled ? "" : " off")} onContextMenu={onMenu}>
       <button className="mod-thumb" onClick={pick} title="Choose a thumbnail">
         {meta.thumb ? (
           <img src={meta.thumb} alt="" />
@@ -359,14 +414,17 @@ function ModCard({
               <Package size={12} /> {pak.name} · {fmtSize(pak.bytes)} · {ago(pak.modified)}
             </div>
             <div className="mod-actions">
-              <button onClick={onEdit}>
-                <Pencil size={14} /> Edit
+              <button className="mod-more" onClick={onEdit} title="Edit its name, author and picture" aria-label="Edit">
+                <Pencil size={14} />
               </button>
               <button onClick={onOpen}>
                 <FolderOpen size={14} /> Open
               </button>
-              <button onClick={onExport} title="Save as a .zip for Deadlock Mod Manager (Add Local Mod) or to share">
-                <Download size={14} /> Export
+              <button onClick={onExtract} title="Get the mod's files out into a folder">
+                <Download size={14} /> Extract
+              </button>
+              <button className="mod-more" onClick={onMenu} title="More (or right click the mod)" aria-label="More">
+                <MoreHorizontal size={15} />
               </button>
             </div>
           </>

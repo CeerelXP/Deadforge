@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { Heart } from "lucide-react";
+import { CacheSettings } from "../components/GameCache";
 import logoUrl from "../assets/logo.png";
 import { Check } from "lucide-react";
 import { forget, LAYOUTS, resetSettings, setSettings, THEMES, useSettings, type Settings as S } from "../lib/settings";
@@ -130,6 +131,8 @@ export default function Settings({ startTour }: { startTour: () => void }) {
           <button onClick={forget}>Forget</button>
         </div>
       </section>
+
+      <CacheSettings />
 
       <section className="set-card about-card">
         <img src={logoUrl} alt="" className="about-logo" />

@@ -28,7 +28,7 @@ Windows 10 or 11, 64-bit. You need Deadlock installed through Steam for the game
 
 ### VPK Browser
 - Open any mod's `pakNN_dir.vpk` (or the game's own `pak01_dir.vpk`) and look through every file.
-- **List or grid view.** In the grid, textures and materials show as thumbnails.
+- **List or grid view.** In the grid, models, textures, materials and effects show as pictures.
 - **Inline previews:** 3D models with their materials, full-size textures, and sounds you can play.
 - **Overview** of what a mod contains: file types by size, biggest folders and files.
 - Search every path, filter by file type, and extract any files to a folder.
@@ -53,10 +53,15 @@ Windows 10 or 11, 64-bit. You need Deadlock installed through Steam for the game
 ### Recolor (ability effects)
 - Pick a hero and an ability effect, and see it play live with a before and after preview.
 - Change its colors with a color wheel, hex codes or presets, including its child effects.
+- **Palette:** pick several colors, and each color of the effect takes one by how hot or cold it is, so multi-color recolors stay clean.
 - **Hide in game:** make an effect invisible without deleting the file.
 
 ### Animations
 - See which animation plays when, and swap clips between them.
+
+### Physics
+- Tune how a model's hair, skirt, cape or cloth moves, with a live preview that plays the model's own game animations.
+- **Add physics** to bones that have none, with presets for hair, skirts, capes, cloth and jiggle.
 
 ### Icons and HUD
 - Change hero portraits, cards, minimap icons, HUD and item images. Your image is resized to fit automatically.
@@ -73,9 +78,14 @@ Windows 10 or 11, 64-bit. You need Deadlock installed through Steam for the game
 - **Export** any mod as a `.zip` that works with **Deadlock Mod Manager** (Add Local Mod).
 
 ### Saving, testing and sharing
-- Every change is held until you press **Save**. **Ctrl+Z** undoes edits.
+- Every change is held until you press **Save**. **Ctrl+Z** undoes and **Ctrl+Y** redoes edits.
+- **Extract to VPK** from any page: save your changes as a mod file wherever you like.
 - **Test in game:** packs your mod into the game's `addons` folder and starts Deadlock.
 - **Export for Mod Manager:** a `.zip` with your mod's VPK inside, ready for Deadlock Mod Manager, GameBanana or a friend.
+
+### Instant loading
+- On the first start, Deadforge offers to prepare the whole game once (about 2.2 GB, or 210 MB for pictures only). After that, pictures and 3D models of game files open right away.
+- It runs in the background, can be paused or deleted in **Settings**, and only redoes what a game update changed.
 
 ### Look and feel
 - Several themes, compact or comfortable spacing, and smooth animations.
@@ -85,7 +95,7 @@ Windows 10 or 11, 64-bit. You need Deadlock installed through Steam for the game
 ## Safety
 
 - Deadforge only writes into the game's `addons` folder when you press **Test in game**. Everything else stays inside Deadforge until you save or export.
-- The app loads nothing from the internet. Its only outside link is the Ko-fi button.
+- The app loads nothing from the internet. Its only outside links, which open in your browser, are Ko-fi and the two sites in the "Looking for mods?" menu.
 - Animation edits keep the game's camera positions as they are, so nothing gives an unfair advantage.
 
 ## Support

@@ -10,7 +10,7 @@ use dl_vpk::{Layers, VpkArchive};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
 
-use super::{open_archive, AnimEdit, AppState, ModelEdit, TexEdit, VfxEdit, VpkResolver};
+use super::{open_archive, physics::PhysEdit, AnimEdit, AppState, ModelEdit, TexEdit, VfxEdit, VpkResolver};
 
 // ---- Undo -----------------------------------------------------------------------------------
 
@@ -27,12 +27,14 @@ pub struct Snapshot {
     templates: BTreeMap<String, String>,
     placed: BTreeMap<String, (String, String, String)>,
     models: BTreeMap<String, ModelEdit>,
+    phys: BTreeMap<String, PhysEdit>,
 }
 
 /// Undo history and whether there are changes not yet saved.
 #[derive(Default)]
 pub struct History {
     pub undo: Mutex<Vec<(String, Snapshot)>>,
+    pub redo: Mutex<Vec<(String, Snapshot)>>,
     pub dirty: Mutex<bool>,
     /// The game VPK opened by the model extractor (separate from the opened mod).
     pub extractor: Mutex<Option<Arc<Layers>>>,
@@ -54,6 +56,7 @@ fn snapshot(s: &AppState) -> Snapshot {
         templates: s.clip_templates.lock().unwrap().clone(),
         placed: s.placed_clips.lock().unwrap().clone(),
         models: s.model_edits.lock().unwrap().clone(),
+        phys: s.phys_edits.lock().unwrap().clone(),
     }
 }
 
@@ -68,6 +71,7 @@ fn restore(s: &AppState, v: Snapshot) {
     *s.clip_templates.lock().unwrap() = v.templates;
     *s.placed_clips.lock().unwrap() = v.placed;
     *s.model_edits.lock().unwrap() = v.models;
+    *s.phys_edits.lock().unwrap() = v.phys;
     s.preview_cache.lock().unwrap().clear();
 }
 
@@ -78,6 +82,7 @@ fn count(s: &AppState) -> usize {
         + s.anim_edits.lock().unwrap().len()
         + s.clip_edits.lock().unwrap().len()
         + s.model_edits.lock().unwrap().len()
+        + s.phys_edits.lock().unwrap().len()
 }
 
 #[derive(Serialize)]
@@ -88,6 +93,7 @@ pub struct EditState {
     dirty: bool,
     /// What Ctrl+Z would undo next.
     undo: Option<String>,
+    redo: Option<String>,
     /// A save exists for the opened VPK.
     saved: bool,
 }
@@ -98,6 +104,7 @@ pub fn edit_state_of(s: &AppState) -> EditState {
         edits: count(s),
         dirty: *s.history.dirty.lock().unwrap(),
         undo: s.history.undo.lock().unwrap().last().map(|(l, _)| l.clone()),
+        redo: s.history.redo.lock().unwrap().last().map(|(l, _)| l.clone()),
         saved,
     }
 }
@@ -116,6 +123,7 @@ pub fn undo_checkpoint(label: String, state: State<AppState>) {
     if u.len() > UNDO_LEVELS {
         u.remove(0);
     }
+    state.history.redo.lock().unwrap().clear();
     *state.history.dirty.lock().unwrap() = true;
 }
 
@@ -129,6 +137,20 @@ pub fn undo_discard(state: State<AppState>) {
 #[tauri::command]
 pub fn undo(app: tauri::AppHandle, state: State<AppState>) -> Option<String> {
     let (label, snap) = state.history.undo.lock().unwrap().pop()?;
+    let now = snapshot(&state);
+    state.history.redo.lock().unwrap().push((label.clone(), now));
+    restore(&state, snap);
+    *state.history.dirty.lock().unwrap() = true;
+    let _ = app.emit_to("viewer", "textures-changed", ());
+    Some(label)
+}
+
+/// Do the last undone change again. Returns what it was.
+#[tauri::command]
+pub fn redo(app: tauri::AppHandle, state: State<AppState>) -> Option<String> {
+    let (label, snap) = state.history.redo.lock().unwrap().pop()?;
+    let now = snapshot(&state);
+    state.history.undo.lock().unwrap().push((label.clone(), now));
     restore(&state, snap);
     *state.history.dirty.lock().unwrap() = true;
     let _ = app.emit_to("viewer", "textures-changed", ());
@@ -137,6 +159,7 @@ pub fn undo(app: tauri::AppHandle, state: State<AppState>) -> Option<String> {
 
 pub fn clear_history(s: &AppState) {
     s.history.undo.lock().unwrap().clear();
+    s.history.redo.lock().unwrap().clear();
     *s.history.dirty.lock().unwrap() = false;
 }
 
@@ -177,6 +200,9 @@ struct Manifest {
     /// Effects switched off (not recolored).
     #[serde(default)]
     vfx_hidden: Vec<String>,
+    /// Tuned physics: model path, blob, settings, values left as they were.
+    #[serde(default)]
+    phys: Vec<(String, String, super::physics::PhysSettings, usize)>,
 }
 
 /// Write every edit of the opened VPK to disk, so nothing is lost and it can be applied later.
@@ -225,6 +251,9 @@ pub fn edits_save(state: State<AppState>) -> Result<EditState, String> {
         }
         m.models.push((t.clone(), e.source.clone(), e.model.clone(), files, e.missing.clone()));
     }
+    for (p, e) in &snap.phys {
+        m.phys.push((p.clone(), blob(&e.bytes)?, e.settings.clone(), e.skipped));
+    }
     std::fs::write(tmp.join("manifest.json"), serde_json::to_vec_pretty(&m).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::rename(&tmp, &dir).map_err(|e| e.to_string())?;
@@ -266,6 +295,9 @@ pub fn edits_load(app: tauri::AppHandle, state: State<AppState>) -> Result<EditS
             f.insert(p.clone(), read(b)?);
         }
         s.models.insert(t.clone(), ModelEdit { source: source.clone(), model: model.clone(), files: f, missing: missing.clone() });
+    }
+    for (p, b, settings, skipped) in &m.phys {
+        s.phys.insert(p.clone(), PhysEdit { bytes: read(b)?, settings: settings.clone(), skipped: *skipped });
     }
     let before = snapshot(&state);
     state.history.undo.lock().unwrap().push(("load saved changes".into(), before));
@@ -451,7 +483,7 @@ pub fn sounds_read(path: String) -> Result<tauri::ipc::Response, String> {
 
 // ---- Hero names -----------------------------------------------------------------------------
 
-fn game_pak() -> Option<PathBuf> {
+pub fn game_pak() -> Option<PathBuf> {
     dl_vpk::guess_game_vpk(Path::new("Z:/__deadforge__/none_dir.vpk"))
 }
 
@@ -525,7 +557,7 @@ pub struct ExtractorInfo {
     models: usize,
 }
 
-fn extractor(state: &AppState) -> Result<Arc<Layers>, String> {
+pub fn extractor(state: &AppState) -> Result<Arc<Layers>, String> {
     state.history.extractor.lock().unwrap().clone().ok_or_else(|| "the game files are not open".into())
 }
 
@@ -619,12 +651,17 @@ fn ex_prepared(state: &AppState, path: &str) -> Result<Arc<(dl_preview::SessionS
         }
     }
     let l = extractor(state)?;
-    let bytes = l.read(path).map_err(|e| format!("{path}: {e}"))?;
-    let src = VpkResolver(l.clone(), BTreeMap::new());
-    let s = ModelSession::open(&bytes, path, &src).map_err(|e| e.to_string())?;
-    let summary = s.summary(&src);
-    let glb = s.glb(&src, 1024).map_err(|e| e.to_string())?;
-    let p = Arc::new((summary, glb));
+    let p = Arc::new(match state.cache.model(path, &l, &|_| false) {
+        Some(kept) => kept,
+        None => {
+            let bytes = l.read(path).map_err(|e| format!("{path}: {e}"))?;
+            let src = VpkResolver(l.clone(), BTreeMap::new());
+            let s = ModelSession::open(&bytes, path, &src).map_err(|e| e.to_string())?;
+            let summary = s.summary(&src);
+            let glb = s.glb(&src, 1024).map_err(|e| e.to_string())?;
+            (summary, glb)
+        }
+    });
     let mut c = state.history.ex_cache.lock().unwrap();
     c.retain(|(k, _)| k != path);
     c.push((path.to_string(), p.clone()));
@@ -652,12 +689,19 @@ pub fn extractor_glb(path: String, state: State<AppState>) -> Result<tauri::ipc:
 pub fn extractor_image(path: String, max: Option<u32>, state: State<AppState>) -> Result<String, String> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     let l = extractor(&state)?;
+    let max = max.unwrap_or(256);
+    if max <= 256 {
+        if let Some((_, url)) = state.cache.picture(&path, &l, &|_| false) {
+            return Ok(url);
+        }
+    }
     let Ok(mut bytes) = l.read(&path) else { return Ok(String::new()) };
     if path.ends_with(".vmat_c") {
         let tex = super::material_color_texture(&bytes).ok_or("no color texture")?;
         bytes = l.read(&tex).map_err(|e| e.to_string())?;
     }
-    let p = dl_preview::texture_to_png(&bytes, max.unwrap_or(256)).map_err(|e| e.to_string())?;
+    let png = if crate::cache::opaque(&path) { dl_preview::texture_to_png_opaque } else { dl_preview::texture_to_png };
+    let p = png(&bytes, max).map_err(|e| e.to_string())?;
     Ok(format!("data:image/png;base64,{}", STANDARD.encode(&p.png)))
 }
 

@@ -1,19 +1,21 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
 const cache = new Map<string, string>();
-// Decoding is CPU work in the backend: a few at a time keeps scrolling smooth.
-let running = 0;
-const waiting: (() => void)[] = [];
-const slot = () =>
+// Decoding is work: only a few at a time, so scrolling stays smooth. Models are slower and
+// have a lane of their own, so they never hold the pictures up. What was scrolled to last
+// comes first.
+type Lane = { running: number; most: number; waiting: (() => void)[] };
+const lanes: Record<string, Lane> = { file: { running: 0, most: 4, waiting: [] }, model: { running: 0, most: 2, waiting: [] } };
+const slot = (l: Lane) =>
   new Promise<void>((res) => {
-    if (running < 4) {
-      running++;
+    if (l.running < l.most) {
+      l.running++;
       res();
-    } else waiting.push(() => (running++, res()));
+    } else l.waiting.push(() => (l.running++, res()));
   });
-const free = () => {
-  running--;
-  waiting.shift()?.();
+const free = (l: Lane) => {
+  l.running--;
+  l.waiting.pop()?.();
 };
 
 /** Forget cached thumbnails (after an edit changed what they show). */
@@ -22,7 +24,7 @@ export const clearThumbs = (prefix = "") => {
 };
 
 /** An image that loads only once it scrolls into view. `load` returns a data URL ("" = none). */
-export default function Thumb({ id, load, fallback, className }: { id: string; load: () => Promise<string>; fallback: ReactNode; className?: string }) {
+export default function Thumb({ id, load, fallback, className, lane = "file" }: { id: string; load: () => Promise<string>; fallback: ReactNode; className?: string; lane?: "file" | "model" }) {
   const [src, setSrc] = useState<string | null>(cache.get(id) ?? null);
   const host = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -32,24 +34,35 @@ export default function Thumb({ id, load, fallback, className }: { id: string; l
     }
     setSrc(null);
     let live = true;
+    let seen = false;
+    let asked = false;
     const el = host.current;
     if (!el) return;
+    const l = lanes[lane];
+    const go = async () => {
+      if (asked) return;
+      asked = true;
+      await slot(l);
+      // Scrolled away (or gone) while it waited: leave the turn to one that can be seen.
+      if (!live || !seen) {
+        asked = false;
+        free(l);
+        return;
+      }
+      io.disconnect();
+      try {
+        cache.set(id, await load());
+      } catch {
+        cache.set(id, "");
+      } finally {
+        free(l);
+      }
+      if (live) setSrc(cache.get(id)!);
+    };
     const io = new IntersectionObserver(
       (es) => {
-        if (!es.some((e) => e.isIntersecting)) return;
-        io.disconnect();
-        void slot().then(() =>
-          load()
-            .then((u) => {
-              cache.set(id, u);
-              if (live) setSrc(u);
-            })
-            .catch(() => {
-              cache.set(id, "");
-              if (live) setSrc("");
-            })
-            .finally(free),
-        );
+        seen = es[es.length - 1].isIntersecting;
+        if (seen) void go();
       },
       { rootMargin: "200px" },
     );

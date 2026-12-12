@@ -8,6 +8,7 @@ use serde_json::Value;
 
 mod adapter;
 pub mod anim;
+pub mod heat;
 pub mod model_swap;
 pub use adapter::{raw_json, hide_vpcf, recolor_vpcf, scan_vpcf, to_json, Patched};
 
@@ -329,5 +330,42 @@ mod tests {
         let c = &v["m_ConstantColor"];
         assert_eq!(c[0], json!(0));
         assert_eq!(c[2], json!(30), "dim stays dim");
+    }
+}
+
+/// How "hot" a color is, 0 (cold) ..= 1 (hot). `warmth`: by its hue (red/orange/yellow hot,
+/// blue/cyan cold, grays in between); else by its brightness (bright = hot, like glowing metal).
+pub fn heat_of(rgb: [u8; 3], warmth: bool) -> f64 {
+    if warmth {
+        let (h, s, _) = rgb_to_hsv(rgb);
+        let w = ((h - 30.0).to_radians().cos() + 1.0) / 2.0;
+        0.5 + (w - 0.5) * s.clamp(0.0, 1.0)
+    } else {
+        (0.2126 * rgb[0] as f64 + 0.7152 * rgb[1] as f64 + 0.0722 * rgb[2] as f64) / 255.0
+    }
+}
+
+/// Palette recolor: every color moves to the palette by how hot it is, so the hottest parts
+/// of the effect take the first palette color and the coldest the last, with smooth blends in
+/// between (never a random jump). `lo`/`hi` = the coldest and hottest heat in the effect, so
+/// the whole palette gets used. `keep_brightness` keeps each color's own brightness.
+pub fn palette_rgb(rgb: [u8; 3], colors: &[[u8; 3]], warmth: bool, lo: f64, hi: f64, keep_brightness: bool) -> [u8; 3] {
+    if colors.is_empty() {
+        return rgb;
+    }
+    let t = if hi - lo > 1e-6 { ((heat_of(rgb, warmth) - lo) / (hi - lo)).clamp(0.0, 1.0) } else { 1.0 };
+    // Hot (t = 1) is the first color.
+    let x = (1.0 - t) * (colors.len() - 1) as f64;
+    let i = (x.floor() as usize).min(colors.len() - 1);
+    let j = (i + 1).min(colors.len() - 1);
+    let f = x - i as f64;
+    let mix = |a: u8, b: u8| (a as f64 + (b as f64 - a as f64) * f).round().clamp(0.0, 255.0) as u8;
+    let out = [mix(colors[i][0], colors[j][0]), mix(colors[i][1], colors[j][1]), mix(colors[i][2], colors[j][2])];
+    if keep_brightness {
+        let (h, s, _) = rgb_to_hsv(out);
+        let (_, _, v) = rgb_to_hsv(rgb);
+        hsv_to_rgb(h, s, v)
+    } else {
+        out
     }
 }

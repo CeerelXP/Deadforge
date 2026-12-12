@@ -1,0 +1,617 @@
+use super::*;
+
+const GAME: &str = "C:/Program Files (x86)/Steam/steamapps/common/Deadlock/game/citadel/pak01_dir.vpk";
+
+fn donors(v: &dl_vpk::VpkArchive) -> Vec<Vec<u8>> {
+    ["models/heroes_wip/geist/geist.vmdl_c", "models/heroes_wip/abrams/abrams.vmdl_c", "models/heroes_staging/haze/haze.vmdl_c", "models/heroes_staging/yamato_v2/yamato.vmdl_c"]
+        .iter()
+        .filter_map(|p| v.read(v.get(p)?).ok())
+        .collect()
+}
+fn chain(b: &[&str]) -> AddChain {
+    serde_json::from_value(serde_json::json!({ "bones": b })).unwrap()
+}
+
+#[test]
+fn hash_matches_valve() {
+    assert_eq!(name_hash("b0"), 2574596613);
+    assert_eq!(name_hash("head"), 1237665725);
+    assert_eq!(name_hash("chest"), 627873529);
+}
+
+#[test]
+fn goal_matches_valve() {
+    for (s, v) in [(0.1, 0.062245548), (0.3, 0.038932323), (0.6, 0.21980101), (0.9, 0.7302165)] {
+        assert!((goal(s).1 - v).abs() < 0.001, "{s}: {} vs {v}", goal(s).1);
+    }
+}
+
+/// DF_ORACLE: a folder of models compiled by Valve's compiler (`x_nocl` without cloth, and
+/// `x_one`, `x_two`, `x_cap`... with it). Builds the same cloth on the plain model and compares.
+#[test]
+fn same_as_valve_compiler() {
+    let Ok(dir) = std::env::var("DF_ORACLE") else { return };
+    let v = dl_vpk::VpkArchive::open(GAME).unwrap();
+    let plain = std::fs::read(format!("{dir}/x_nocl.vmdl_c")).unwrap();
+    let mut one = chain(&["a0", "a1", "a2"]);
+    (one.stiff_top, one.stiff_tip, one.bend) = (0.1, 0.1, 1.0);
+    let mut b = one.clone();
+    b.bones = vec!["b0".into(), "b1".into(), "b2".into()];
+    let mut jig = chain(&["br"]);
+    jig.bones = vec!["br".into()];
+    for (name, c) in [("one", vec![one.clone()]), ("two", vec![one.clone(), b]), ("jig1", vec![jig])] {
+        let mine = add(&plain, &c, &[], &donors(&v)).unwrap();
+        let theirs = std::fs::read(format!("{dir}/x_{name}.vmdl_c")).unwrap();
+        let (a, t) = (fe_value(&mine).unwrap(), fe_value(&theirs).unwrap());
+        println!("== {name}");
+        let Value::Object(tm) = &t else { panic!() };
+        for (k, tv) in tm {
+            let av = a.get(k);
+            if !av.is_some_and(|av| close(av, tv)) {
+                println!("  {k}\n    mine  {:?}\n    valve {tv:?}", av);
+            }
+        }
+        let fl = |x: &[u8]| {
+            let r = Resource::parse(x).unwrap();
+            kv3::decode(r.data_block().unwrap()).unwrap().get("m_modelSkeleton").unwrap().get("m_nFlag").cloned()
+        };
+        assert!(close(&fl(&mine).unwrap(), &fl(&theirs).unwrap()), "bone flags");
+        let r = Resource::parse(&mine).unwrap();
+        println!("  blocks {:?}", r.blocks().iter().map(|b| String::from_utf8_lossy(&b.kind).to_string()).collect::<Vec<_>>());
+    }
+}
+fn close(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| close(x, y)),
+        (Value::Object(x), Value::Object(_)) => x.iter().all(|(k, v)| b.get(k).is_some_and(|w| close(v, w))),
+        (Value::String(x), Value::String(y)) => x == y,
+        _ => (float(a) - float(b)).abs() < 1e-3 * (1.0 + float(b).abs()),
+    }
+}
+
+/// DF_GAME=1: on every hero, add physics to the first free chains and jiggle bones, and check
+/// that everything the model had is still there, pointing at the same nodes.
+#[test]
+fn every_hero() {
+    if std::env::var("DF_GAME").is_err() {
+        return;
+    }
+    let v = dl_vpk::VpkArchive::open(GAME).unwrap();
+    let don = donors(&v);
+    let (mut ok, mut none, mut bad) = (0, 0, 0);
+    for e in v.entries() {
+        if !e.path.starts_with("models/heroes") || !e.path.ends_with(".vmdl_c") {
+            continue;
+        }
+        let Ok(b) = v.read(e) else { continue };
+        let Ok(o) = offer(&b) else { continue };
+        let free = |i: usize| o.bones[i].cloth.is_none() && !o.bones[i].body;
+        let kids = |i: usize| -> Vec<usize> { (0..o.bones.len()).filter(|&j| o.bones[j].parent == i as i32).collect() };
+        let dist = |a: usize, b: usize| (0..3).map(|k| (o.bones[a].pos[k] - o.bones[b].pos[k]).powi(2)).sum::<f32>().sqrt();
+        let mut chains: Vec<AddChain> = vec![];
+        let mut seen = HashSet::new();
+        for i in 0..o.bones.len() {
+            if chains.len() >= 3 || !free(i) || seen.contains(&i) {
+                continue;
+            }
+            let mut c = vec![i];
+            while let Some(&n) = kids(*c.last().unwrap()).iter().find(|&&n| free(n) && !seen.contains(&n) && dist(n, *c.last().unwrap()) > 0.1) {
+                c.push(n);
+            }
+            seen.extend(c.iter().copied());
+            chains.push(chain(&c.iter().map(|&i| o.bones[i].name.as_str()).collect::<Vec<_>>()));
+        }
+        if chains.is_empty() {
+            none += 1;
+            continue;
+        }
+        let body: Vec<String> = o.body.iter().filter(|x| !x.used).map(|x| x.bone.clone()).collect();
+        match add(&b, &chains, &body, &don) {
+            Ok(out) => {
+                ok += 1;
+                let block = Resource::parse(&out).unwrap();
+                let doc = kv3::decode_lossless(block.find_block(*b"PHYS").unwrap()).unwrap();
+                assert!(!empty_typed(&doc.root.val), "{}: an empty typed list, which the game refuses", e.path);
+                // DF_DUMP=<dir>: every few models (and all that had no physics), for Valve's own reader.
+                if let Ok(d) = std::env::var("DF_DUMP") {
+                    let fresh = Resource::parse(&b).unwrap().find_block(*b"PHYS").is_none() || morphic::model::decode_fe_model(&b).is_none();
+                    if fresh || ok % 4 == 0 {
+                        std::fs::write(format!("{d}/v_{}{ok}.vmdl_c", if fresh { "f" } else { "o" }), &out).unwrap();
+                    }
+                }
+                same_links(&b, &out, &e.path);
+                assert!(morphic::model::decode(&out).is_ok() == morphic::model::decode(&b).is_ok(), "{}", e.path);
+            }
+            Err(x) => {
+                bad += 1;
+                println!("{}: {x}", e.path);
+            }
+        }
+    }
+    println!("ok {ok}, no free bones {none}, refused {bad}");
+}
+
+/// Every list of the old physics is still in the new, naming the same nodes.
+fn same_links(old: &[u8], new: &[u8], path: &str) {
+    let (Some(Value::Object(a)), Some(b)) = (fe_value(old), fe_value(new)) else { return };
+    let a = Value::Object(a);
+    let names = |f: &Value| -> Vec<String> { list(f, "m_CtrlName").iter().map(|x| text(x).to_string()).collect() };
+    let (na, nb) = (names(&a), names(&b));
+    fn named(v: &Value, n: &[String], key: &str) -> String {
+        match v {
+            Value::Object(m) => m.iter().map(|(k, x)| format!("{k}={} ", named(x, n, k))).collect(),
+            Value::Array(x) => x.iter().map(|x| named(x, n, key) + ",").collect(),
+            Value::Int(_) | Value::UInt(_) if NODE_KEYS.contains(&key) => n.get(int(v).unwrap() as usize).cloned().unwrap_or_else(|| format!("{v:?}")),
+            Value::Int(_) | Value::UInt(_) => int(v).unwrap().to_string(),
+            v => format!("{v:?}"),
+        }
+    }
+    for k in NODE_LISTS {
+        let (x, y) = (list(&a, k), list(&b, k));
+        assert!(y.len() >= x.len(), "{path} {k}");
+        for (p, q) in x.iter().zip(y) {
+            assert_eq!(named(p, &na, ""), named(q, &nb, ""), "{path} {k}");
+        }
+    }
+    for k in NODE_INDEX {
+        for (p, q) in list(&a, k).iter().zip(list(&b, k)) {
+            assert_eq!(named(p, &na, "nNode"), named(q, &nb, "nNode"), "{path} {k}");
+        }
+    }
+    for k in &["m_InitPose", "m_NodeIntegrator", "m_NodeInvMasses"] {
+        for (i, n) in na.iter().enumerate() {
+            let j = nb.iter().position(|x| x == n).unwrap();
+            assert!(close(&list(&a, k)[i], &list(&b, k)[j]), "{path} {k} {n}");
+        }
+    }
+    // Every name's hash, and the pose of a bone the model already had, agree with how I make them.
+    for (i, h) in list(&b, "m_CtrlHash").iter().enumerate() {
+        assert_eq!(int(h).unwrap() as u64, name_hash(&nb[i]), "{path} hash {}", nb[i]);
+    }
+    let sk = decode_skeleton(new).unwrap();
+    for (i, n) in na.iter().enumerate() {
+        if let Ok((p, _)) = pose(&sk, n) {
+            let Value::Array(ip) = &list(&a, "m_InitPose")[i] else { continue };
+            let d = (0..3).map(|c| (p[c] - float(&ip[c])).abs()).fold(0.0, f64::max);
+            if d > 0.1 {
+                println!("{path}: {n} pose off by {d:.3}");
+            }
+        }
+    }
+    // The fixed nodes come first, and the tree is whole.
+    let s = num(&b, "m_nStaticNodes");
+    for (i, m) in list(&b, "m_NodeInvMasses").iter().enumerate() {
+        assert!((float(m) == 0.0) == (i < s) || float(m) == 0.0, "{path} mass {i}");
+    }
+    let d = nb.len() - s;
+    assert_eq!(list(&b, "m_TreeParents").len(), 2 * d - 1, "{path}");
+    assert_eq!(list(&b, "m_TreeChildren").len(), d - 1, "{path}");
+}
+
+/// DF_LIST=1: the bones of every hero's main model that could be given physics.
+#[test]
+fn list_free() {
+    if std::env::var("DF_LIST").is_err() {
+        return;
+    }
+    let v = dl_vpk::VpkArchive::open(GAME).unwrap();
+    for e in v.entries() {
+        let p: Vec<&str> = e.path.split('/').collect();
+        if !e.path.starts_with("models/heroes") || p.len() != 4 || p[3].strip_suffix(".vmdl_c") != Some(p[2]) {
+            continue;
+        }
+        let Some(o) = v.read(e).ok().and_then(|b| offer(&b).ok()) else { continue };
+        let free: Vec<&str> = o.bones.iter().filter(|b| b.cloth.is_none() && !b.body).map(|b| b.name.as_str()).collect();
+        println!("{} body {}: {}", e.path, o.body.len(), free.join(" "));
+    }
+}
+
+/// DF_SURVEY=1: the numbers Valve gave its own hair and skirts.
+#[test]
+fn survey_hair_skirt() {
+    if std::env::var("DF_SURVEY").is_err() {
+        return;
+    }
+    let v = dl_vpk::VpkArchive::open(GAME).unwrap();
+    for e in v.entries() {
+        let p: Vec<&str> = e.path.split('/').collect();
+        if !e.path.starts_with("models/heroes") || p.len() != 4 || p[3].strip_suffix(".vmdl_c") != Some(p[2]) {
+            continue;
+        }
+        let Some(fe) = v.read(e).ok().and_then(|b| morphic::model::decode_fe_model(&b)) else { continue };
+        for kind in ["hair", "skirt", "coat", "cape", "dress", "tail", "robe", "cloak", "scarf", "jacket"] {
+            let ix: Vec<usize> = (0..fe.nodes.len()).filter(|&i| (std::env::var("DF_SURVEY").unwrap() == "cc") == fe.nodes[i].name.starts_with('$') && fe.nodes[i].name.to_lowercase().contains(kind)).collect();
+            let dy: Vec<usize> = ix.iter().copied().filter(|&i| !fe.nodes[i].is_pinned()).collect();
+            if dy.is_empty() {
+                continue;
+            }
+            println!("## {} {kind} pinned {} moving {}", p[2], ix.len() - dy.len(), dy.len());
+            for &i in &ix {
+                let n = &fe.nodes[i];
+                let links: Vec<String> = fe.rods.iter().filter(|r| r.a == i || r.b == i).map(|r| { let o = if r.a == i { r.b } else { r.a }; format!("{}({:.2},{:.1}-{:.1})", fe.nodes[o].name, r.relax, r.min, r.max) }).collect();
+                println!("{}{} s{:.2} v{:.4} g{:.2} d{:.2} r{:.1} f{:.2} m{:x} z{:.0} | {}", n.name, if n.is_pinned() { "*" } else { "" }, n.anim_force.cbrt(), n.anim_vertex, n.gravity / 360.0, n.damping, n.collide_radius, n.friction, n.collision_mask, n.init_pos[2], links.join(" "));
+            }
+        }
+    }
+}
+
+/// DF_SKIRT=1: how Valve links the priest's skirt.
+#[test]
+fn dump_priest_skirt() {
+    if std::env::var("DF_SKIRT").is_err() {
+        return;
+    }
+    let v = dl_vpk::VpkArchive::open(GAME).unwrap();
+    for e in v.entries().iter().filter(|e| e.path.ends_with("/priest/priest.vmdl_c")) {
+        let b = v.read(e).unwrap();
+        let fe = &fe_value(&b).unwrap();
+        if let Value::Object(o) = fe {
+            for (k, x) in o.iter() {
+                if let Value::Array(a) = x { if !a.is_empty() { println!("{k} {}", a.len()) } }
+            }
+        }
+        for k in ["m_SimdRodsAnim", "m_RodsAnim", "m_Ropes", "m_Rods"] {
+            println!("{k}: {:.600}", format!("{:?}", list(fe, k).iter().take(3).collect::<Vec<_>>()));
+        }
+        let names: Vec<&str> = list(fe, "m_CtrlName").iter().map(text).collect();
+        println!("{:?}", names.iter().enumerate().filter(|x| x.1.contains("kirt")).collect::<Vec<_>>());
+    }
+}
+
+/// DF_VPK=<paks, ;-separated>: list each pak and the models' blocks and references.
+#[test]
+fn inspect_paks() {
+    let Ok(paks) = std::env::var("DF_VPK") else { return };
+    for p in paks.split(';') {
+        let v = dl_vpk::VpkArchive::open(p).unwrap();
+        println!("#### {p}");
+        for e in v.entries() {
+            let b = match v.read(e) { Ok(b) => b, Err(x) => { println!("  {} UNREADABLE {x}", e.path); continue } };
+            println!("  {} {}", e.path, b.len());
+            if e.path.ends_with("vmdl_c") {
+                let r = Resource::parse(&b).unwrap();
+                println!("     head {:02x?} size field {}", &b[..16], u32::from_le_bytes(b[..4].try_into().unwrap()));
+                for x in r.blocks() { println!("     {:?} {} {}", String::from_utf8_lossy(&x.kind), x.offset, x.size); }
+                std::fs::write(format!("{}/{}_{}", std::env::var("DF_OUT").unwrap(), p.rsplit(['/', '\\']).next().unwrap(), e.path.rsplit('/').next().unwrap()), &b).unwrap();
+            }
+        }
+    }
+}
+
+/// DF_DIFF="a;b": what differs between two models' PHYS and DATA.
+#[test]
+fn diff_models() {
+    let Ok(x) = std::env::var("DF_DIFF") else { return };
+    let (a, b) = x.split_once(';').unwrap();
+    let (a, b) = (std::fs::read(a).unwrap(), std::fs::read(b).unwrap());
+    fn short(v: &Value) -> String { let s = format!("{v:?}"); s.chars().take(160).collect() }
+    fn walk(p: &str, a: &Value, b: &Value, n: &mut usize) {
+        if *n > 150 || format!("{a:?}") == format!("{b:?}") { return }
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => {
+                for (k, v) in x.iter() { match get(b, k) { Some(w) => walk(&format!("{p}.{k}"), v, w, n), None => println!("- {p}.{k}") } }
+                for (k, _) in y.iter() { if get(a, k).is_none() { println!("+ {p}.{k}") } }
+            }
+            (Value::Array(x), Value::Array(y)) => {
+                println!("{p}: [{}] -> [{}]  {} => {}", x.len(), y.len(), short(&x[0.min(x.len()-1)..1.min(x.len())].first().cloned().unwrap_or(Value::Null)), short(y.first().unwrap_or(&Value::Null))); *n += 1;
+            }
+            _ => { println!("{p}: {} -> {}", short(a), short(b)); *n += 1 }
+        }
+    }
+    let (ra, rb) = (Resource::parse(&a).unwrap(), Resource::parse(&b).unwrap());
+    for k in [b"PHYS", b"CTRL", b"RED2"] {
+        println!("== {}", String::from_utf8_lossy(k));
+        for (n, r) in [("a", &ra), ("b", &rb)] { let d = r.find_block(*k).unwrap(); println!("{n} head {:02x?}", &d[..120]); }
+        let (x, y) = (kv3::decode(ra.find_block(*k).unwrap()).unwrap(), kv3::decode(rb.find_block(*k).unwrap()).unwrap());
+        walk("", &x, &y, &mut 0);
+    }
+    println!("== DATA");
+    for (n, r) in [("a", &ra), ("b", &rb)] { let d = r.data_block().unwrap(); println!("{n} head {:02x?}", &d[..120]); }
+    walk("", &kv3::decode(ra.data_block().unwrap()).unwrap(), &kv3::decode(rb.data_block().unwrap()).unwrap(), &mut 0);
+    let names = |v: &[u8]| list(&fe_value(v).unwrap(), "m_CtrlName").iter().map(|x| text(x).to_string()).collect::<Vec<_>>();
+    let (x, y) = (names(&a), names(&b));
+    println!("new nodes: {:?}", y.iter().filter(|n| !x.contains(n)).collect::<Vec<_>>());
+    println!("gone nodes: {:?}", x.iter().filter(|n| !y.contains(n)).collect::<Vec<_>>());
+}
+
+/// DF_STEPS=<vmdl_c>, DF_OUT=<dir>: the model written back by each step on its own, for Valve's reader.
+#[test]
+fn write_steps() {
+    let Ok(p) = std::env::var("DF_STEPS") else { return };
+    let out = std::env::var("DF_OUT").unwrap();
+    let b = std::fs::read(p).unwrap();
+    let res = Resource::parse(&b).unwrap();
+    let phys = res.find_block(*b"PHYS").unwrap();
+    let idx = res.blocks().iter().position(|x| x.kind == *b"PHYS").unwrap();
+    let doc = kv3::decode_lossless(phys).unwrap();
+    let same = kv3::encode_v5(&doc).unwrap();
+    let ints = |d: &[u8]| (7..30).map(|i| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap())).collect::<Vec<_>>();
+    println!("valve {:?}\nours  {:?}", ints(phys), ints(&same));
+    std::fs::write(format!("{out}/h_same.vmdl_c"), rebuild(&res, &b, vec![(*b"PHYS", same)]).unwrap()).unwrap();
+    let like = kv3::encode_v5_like(&doc.to_value(), &doc).unwrap();
+    println!("like  {:?}", ints(&like));
+    std::fs::write(format!("{out}/h_like.vmdl_c"), rebuild(&res, &b, vec![(*b"PHYS", like)]).unwrap()).unwrap();
+    let c: AddChain = chain(&["hair_b_0", "hair_b_1", "hair_b_2", "hair_b_3"]);
+    for (n, body) in [("chain", vec![]), ("body", vec!["leg_upper_L".to_string()])] {
+        let r = add(&b, std::slice::from_ref(&c), &body, std::slice::from_ref(&b)).unwrap();
+        let rr = Resource::parse(&r).unwrap();
+        println!("{n} {:?}", ints(rr.find_block(*b"PHYS").unwrap()));
+        std::fs::write(format!("{out}/h_{n}.vmdl_c"), &r).unwrap();
+    }
+    let (pt, sk) = crate::physics::patch(phys, &[(vec![kv3::Seg::Key("m_pFeModel".into()), kv3::Seg::Key("m_NodeIntegrator".into()), kv3::Seg::Index(40), kv3::Seg::Key("flGravity".into())], 300.0)]);
+    println!("patch skipped {sk} {:?}", ints(&pt));
+    std::fs::write(format!("{out}/h_patch.vmdl_c"), res.rebuild_with_block(idx, &pt).unwrap()).unwrap();
+}
+
+/// DF_BAD=<good vmdl_c;bad vmdl_c>: which lists of the bad one are stored in another form.
+#[test]
+fn list_forms() {
+    let Ok(x) = std::env::var("DF_BAD") else { return };
+    let (g, p) = x.split_once(';').unwrap();
+    let out = std::env::var("DF_OUT").unwrap();
+    let ints = |d: &[u8]| (5..30).map(|i| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap())).collect::<Vec<_>>();
+    let load = |p: &str| { let b = std::fs::read(p).unwrap(); let r = Resource::parse(&b).unwrap(); kv3::decode_lossless(r.find_block(*b"PHYS").unwrap()).unwrap() };
+    let (a, b) = (load(g), load(p));
+    let raw = std::fs::read(p).unwrap();
+    let res = Resource::parse(&raw).unwrap();
+    let again = encode(&b.to_value(), &b).unwrap();
+    println!("file  {:?}\nagain {:?}", ints(res.find_block(*b"PHYS").unwrap()), ints(&again));
+    std::fs::write(format!("{out}/h_again.vmdl_c"), rebuild(&res, &raw, vec![(*b"PHYS", again)]).unwrap()).unwrap();
+    fn form(n: &Node) -> String { match &n.val { Val::Typed { sub, items, .. } => format!("tag {} sub {sub} len {}", n.tag, items.len()), Val::Array(i) => format!("tag {} len {}", n.tag, i.len()), _ => format!("tag {}", n.tag) } }
+    let Val::Object(fa) = &a.root.get("m_pFeModel").unwrap().val else { panic!() };
+    let Val::Object(fb) = &b.root.get("m_pFeModel").unwrap().val else { panic!() };
+    for (k, n) in fb.iter() {
+        let o = fa.iter().find(|x| x.0 == *k).map(|x| form(&x.1)).unwrap_or_default();
+        if o != form(n) { println!("{k}: {o} -> {}", form(n)); }
+    }
+}
+
+/// DF_FIX="in_dir.vpk;out_dir.vpk": the same pak with its models' physics repaired.
+#[test]
+fn fix_pak() {
+    let Ok(x) = std::env::var("DF_FIX") else { return };
+    let (i, o) = x.split_once(';').unwrap();
+    let v = dl_vpk::VpkArchive::open(i).unwrap();
+    let files: Vec<(String, Vec<u8>)> = v.entries().iter().map(|e| {
+        let b = v.read_verified(e).unwrap();
+        let h = if e.path.ends_with(".vmdl_c") { heal(&b) } else { None };
+        println!("{} {}", e.path, if h.is_some() { "REPAIRED" } else { "same" });
+        (e.path.clone(), h.unwrap_or(b))
+    }).collect();
+    dl_vpk::write_vpk(o, &files).unwrap();
+    let c = dl_vpk::VpkArchive::open(o).unwrap();
+    for e in c.entries() { c.read_verified(e).unwrap(); }
+    assert_eq!(c.entries().len(), v.entries().len());
+}
+
+/// DF_DUMP_FE=<vmdl_c>: every bone's physics.
+#[test]
+fn dump_fe() {
+    let Ok(p) = std::env::var("DF_DUMP_FE") else { return };
+    let b = std::fs::read(p).unwrap();
+    let fe = morphic::model::decode_fe_model(&b).unwrap();
+    for (i, n) in fe.nodes.iter().enumerate() {
+        if n.name.starts_with('$') { continue }
+        let links: Vec<String> = fe.rods.iter().filter(|r| r.b == i || r.a == i).map(|r| format!("{}({:.2},{:.1}-{:.1})", fe.nodes[if r.a == i { r.b } else { r.a }].name, r.relax, r.min, r.max)).collect();
+        println!("{i} {}{} im{:.4} s{:.2} v{:.3} g{:.2} d{:.2} r{:.1} f{:.2} m{:x} ({:.0},{:.0},{:.0}) | {}", n.name, if n.is_pinned() { "*" } else { "" }, n.inv_mass, n.anim_force.cbrt(), n.anim_vertex, n.gravity / 360.0, n.damping, n.collide_radius, n.friction, n.collision_mask, n.init_pos[0], n.init_pos[1], n.init_pos[2], if links.len() > 8 { format!("{} rods", links.len()) } else { links.join(" ") });
+    }
+    let v = fe_value(&b).unwrap();
+    for k in RIGIDS { for c in list(&v, k) { println!("{k} {} {:?}", text(&list(&v, "m_CtrlName")[num(c, "nNode")]), c); } }
+    let r = Resource::parse(&b).unwrap();
+    let phys = kv3::decode(r.find_block(*b"PHYS").unwrap()).unwrap();
+    for (k, s) in body_shapes(&phys) { println!("BODY {k} {s:?} at {:?}", pose(&decode_skeleton(&b).unwrap(), &k).map(|p| p.0)); }
+    if let Value::Object(m) = &v { for (k, x) in m { if let Value::Array(a) = x { if !a.is_empty() { print!("{k}:{} ", a.len()) } } else { print!("{k}={x:?} ") } } println!(); }
+}
+
+/// DF_VERTS="in.vmdl_c;out.csv": the mesh's points with their strongest bone.
+#[test]
+fn dump_verts() {
+    let Ok(x) = std::env::var("DF_VERTS") else { return };
+    let (i, o) = x.split_once(';').unwrap();
+    let m = morphic::model::decode(&std::fs::read(i).unwrap()).unwrap();
+    let mut out = String::new();
+    for (mi, p) in m.meshes.iter().enumerate() {
+        for pr in &p.primitives {
+            let vb = &p.vertex_buffers[pr.vertex_buffer];
+            let used: HashSet<u32> = pr.indices.iter().copied().collect();
+            for &v in &used {
+                let v = v as usize;
+                let (Some(j), Some(w)) = (vb.joints.get(v), vb.weights.get(v)) else { continue };
+                let mut b: Vec<(f32, &str)> = (0..4).map(|k| (w[k], m.skeleton.bones.get(j[k] as usize).map_or("?", |b| b.name.as_str()))).collect();
+                b.sort_by(|a, b| b.0.total_cmp(&a.0));
+                out += &format!("{mi},{},{},{},{},{},{:.2},{},{:.2}\n", pr.material.rsplit('/').next().unwrap(), vb.positions[v][0], vb.positions[v][1], vb.positions[v][2], b[0].1, b[0].0, b[1].1, b[1].0);
+            }
+        }
+    }
+    std::fs::write(o, out).unwrap();
+}
+
+/// DF_RAW="model;name part": every entry of the physics that names a matching node.
+#[test]
+fn raw_nodes() {
+    let Ok(x) = std::env::var("DF_RAW") else { return };
+    let (p, part) = x.split_once(';').unwrap();
+    let b = std::fs::read(p).unwrap();
+    let fe = fe_value(&b).unwrap();
+    let names: Vec<String> = list(&fe, "m_CtrlName").iter().map(|n| text(n).to_string()).collect();
+    let sk = decode_skeleton(&b).unwrap();
+    for b in sk.bones.iter().filter(|b| b.name.contains(part)) { println!("BONE {} <- {:?} flags {:x}", b.name, b.parent.map(|p| &sk.bones[p].name), b.flags); }
+    for (i, n) in names.iter().enumerate().filter(|x| x.1.contains(part)) { println!("NODE {i} {n} parent {:?}", list(&fe, "m_SkelParents")[i]); }
+    for k in NODE_LISTS.iter().filter(|k| **k != "m_Rods" && !k.contains("Simd")) {
+        for e in list(&fe, k) {
+            let mut hit = vec![];
+            if let Value::Object(m) = e { for (q, v) in m { if NODE_KEYS.contains(&q.as_str()) {
+                let ix: Vec<i64> = match v { Value::Array(a) => a.iter().filter_map(int).collect(), v => int(v).into_iter().collect() };
+                for i in ix { if let Some(n) = names.get(i as usize) { hit.push(format!("{q}={n}")); } }
+            } } }
+            if hit.iter().any(|h| h.contains(part)) { println!("{k} {hit:?} {}", format!("{e:?}").chars().take(260).collect::<String>()); }
+        }
+    }
+}
+
+#[test]
+fn stray_form() {
+    let Ok(p) = std::env::var("DF_STRAY") else { return };
+    let fe = fe_value(&std::fs::read(p).unwrap()).unwrap();
+    for k in ["m_SimdAnimStrayRadii", "m_Ropes", "m_LockToParent", "m_VertexMaps"] { println!("{k}: {:.900}", format!("{:?}", list(&fe, k))); }
+    let m = list(&fe, "m_TreeCollisionMasks"); println!("masks {:?}", m.iter().map(|x| int(x).unwrap()).fold(BTreeMap::new(), |mut a, x| { *a.entry(x).or_insert(0) += 1; a }));
+    println!("root {:?} par {:?}", m.last(), list(&fe, "m_TreeParents").last());
+}
+
+/// DF_MAKE="in.vmdl_c;out.vmdl_c;settings json": a model with those settings, as the app would.
+#[test]
+fn make_model() {
+    let Ok(x) = std::env::var("DF_MAKE") else { return };
+    let p: Vec<&str> = x.splitn(3, ';').collect();
+    let s: crate::physics::PhysSettings = serde_json::from_str(p[2]).unwrap();
+    let v = dl_vpk::VpkArchive::open(GAME).unwrap();
+    let b = crate::physics::build(std::fs::read(p[0]).unwrap(), &s, &donors(&v)).unwrap();
+    std::fs::write(p[1], b).unwrap();
+}
+
+/// DF_GAME=1: loosening every hero's hair and skirts reads back (DF_DUMP: written out too).
+#[test]
+fn loosen_heroes() {
+    if std::env::var("DF_GAME").is_err() { return }
+    let v = dl_vpk::VpkArchive::open(GAME).unwrap();
+    let don = donors(&v);
+    let (mut ok, mut same, mut bad) = (0, 0, 0);
+    for e in v.entries().iter().filter(|e| e.path.starts_with("models/heroes") && e.path.ends_with(".vmdl_c")) {
+        let Ok(b) = v.read(e) else { continue };
+        if fe_value(&b).is_none() { continue }
+        match loosen(&b, 0.5, &HashSet::new(), &don) {
+            Ok(o) if o == b => same += 1,
+            Ok(o) => {
+                ok += 1;
+                let r = Resource::parse(&o).unwrap();
+                assert!(!empty_typed(&kv3::decode_lossless(r.find_block(*b"PHYS").unwrap()).unwrap().root.val));
+                if let Ok(d) = std::env::var("DF_DUMP") { if ok % 2 == 0 { std::fs::write(format!("{d}/l_{ok}.vmdl_c"), &o).unwrap(); } }
+            }
+            Err(x) => { bad += 1; println!("{}: {x}", e.path) }
+        }
+    }
+    println!("loosened {ok}, nothing to loosen {same}, refused {bad}");
+}
+
+/// DF_PACK="in pak;out pak;settings json": the pak with its hero model built with those settings.
+#[test]
+fn pack_model() {
+    let Ok(x) = std::env::var("DF_PACK") else { return };
+    let p: Vec<&str> = x.splitn(3, ';').collect();
+    let s: crate::physics::PhysSettings = serde_json::from_str(p[2]).unwrap();
+    let game = dl_vpk::VpkArchive::open(GAME).unwrap();
+    let v = dl_vpk::VpkArchive::open(p[0]).unwrap();
+    let files: Vec<(String, Vec<u8>)> = v.entries().iter().map(|e| {
+        let b = v.read_verified(e).unwrap();
+        (e.path.clone(), if e.path.ends_with(".vmdl_c") { crate::physics::build(b, &s, &donors(&game)).unwrap() } else { b })
+    }).collect();
+    dl_vpk::write_vpk(p[1], &files).unwrap();
+    let c = dl_vpk::VpkArchive::open(p[1]).unwrap();
+    for e in c.entries() { c.read_verified(e).unwrap(); }
+    assert_eq!(c.entries().len(), v.entries().len());
+}
+
+/// DF_KINDS=1: per kind of part, the middle values of Valve's own chains (for the presets).
+#[test]
+fn survey_kinds() {
+    if std::env::var("DF_KINDS").is_err() {
+        return;
+    }
+    let v = dl_vpk::VpkArchive::open(GAME).unwrap();
+    let kinds: &[(&str, &[&str])] = &[
+        ("bangs", &["bang", "fringe"]),
+        ("pony", &["pony", "pigtail", "braid"]),
+        ("hair", &["hair"]),
+        ("skirt", &["skirt", "dress"]),
+        ("cape", &["cape", "cloak"]),
+        ("coat", &["coat", "jacket", "robe", "lapel"]),
+        ("scarf", &["scarf", "tie", "ribbon", "bow_", "sash", "veil"]),
+        ("sleeve", &["sleeve", "cuff"]),
+        ("cloth", &["cloth", "flap", "apron", "hood"]),
+        ("strap", &["strap", "belt", "pouch", "bag", "purse", "holster"]),
+        ("chain", &["chain", "rope", "cord", "cable", "charm", "pendant", "necklace", "earring", "tassel"]),
+        ("tail", &["tail"]),
+        ("ear", &["ear_", "ears", "_ear"]),
+        ("wing", &["wing", "feather"]),
+        ("beard", &["beard", "mustache"]),
+        ("tentacle", &["tentacle", "tongue", "antenna"]),
+        ("body", &["breast", "boob", "butt", "belly", "chest_fat", "jiggle", "fat"]),
+    ];
+    let mut rows: BTreeMap<&str, Vec<(String, [f64; 9])>> = BTreeMap::new();
+    let mut seen = HashSet::new();
+    let mut jig = 0;
+    for e in v.entries() {
+        if !e.path.starts_with("models/") || !e.path.ends_with(".vmdl_c") {
+            continue;
+        }
+        let Ok(b) = v.read(e) else { continue };
+        let Some(fe) = morphic::model::decode_fe_model(&b) else { continue };
+        let stem = e.path.rsplit('/').next().unwrap().to_string();
+        if !seen.insert(stem.clone()) {
+            continue;
+        }
+        for j in list(&fe_value(&b).unwrap(), "m_JiggleBones") {
+            jig += 1;
+            let n = num(j, "m_nNode");
+            println!("JIG {stem} {} {:?}", fe.nodes[n].name, get(j, "m_jiggleBone"));
+        }
+        let name = |i: usize| fe.nodes[i].name.to_lowercase();
+        let kind = |i: usize| if name(i).starts_with('$') { None } else { kinds.iter().find(|(_, l)| l.iter().any(|x| name(i).contains(x))).map(|k| k.0) };
+        let dy: Vec<usize> = (0..fe.nodes.len()).filter(|&i| !fe.nodes[i].is_pinned()).collect();
+        let parent = |i: usize| fe.skel_parents.get(i).copied().unwrap_or(-1);
+        // Chains: from each tip up to the first fixed bone.
+        for &tip in dy.iter().filter(|&&i| !dy.iter().any(|&j| parent(j) == i as i32)) {
+            let Some(k) = kind(tip) else { continue };
+            let mut c = vec![tip];
+            while parent(c[c.len() - 1]) >= 0 && !fe.nodes[parent(c[c.len() - 1]) as usize].is_pinned() && c.len() < 60 {
+                c.push(parent(c[c.len() - 1]) as usize);
+            }
+            let (t, p) = (&fe.nodes[*c.last().unwrap()], &fe.nodes[tip]);
+            let bend: Vec<f64> = fe.rods.iter().filter(|r| c.contains(&r.a) && c.contains(&r.b) && r.relax < 0.999).map(|r| f64::from(r.relax)).collect();
+            rows.entry(k).or_default().push((
+                format!("{stem}:{}", p.name),
+                [c.len() as f64, f64::from(t.anim_force).cbrt(), f64::from(p.anim_force).cbrt(), f64::from(t.anim_vertex), f64::from(p.gravity) / 360.0, f64::from(t.collide_radius), f64::from(p.collide_radius), f64::from(p.friction), if bend.is_empty() { -1.0 } else { bend.iter().sum::<f64>() / bend.len() as f64 }],
+            ));
+        }
+    }
+    println!("jiggle bones in the game: {jig}");
+    for (k, r) in &rows {
+        let col = |i: usize, q: f64| {
+            let mut x: Vec<f64> = r.iter().map(|y| y.1[i]).collect();
+            x.sort_by(f64::total_cmp);
+            x[((x.len() - 1) as f64 * q) as usize]
+        };
+        println!("KIND {k} n={} (len, top, tip, vtx, grav, r0, r1, fric, bend)", r.len());
+        for q in [0.25, 0.5, 0.75] {
+            println!("   q{q}: {}", (0..9).map(|i| format!("{:.2}", col(i, q))).collect::<Vec<_>>().join(" "));
+        }
+        let mut m: Vec<&str> = r.iter().map(|x| x.0.split(':').next().unwrap()).collect();
+        m.dedup();
+        println!("   {}", m.iter().take(14).copied().collect::<Vec<_>>().join(" "));
+    }
+}
+
+/// A jiggle bone with every option on, as Valve's compiler writes it (flags 113).
+#[test]
+fn jiggle_options() {
+    if std::env::var("DF_GAME").is_err() {
+        return;
+    }
+    let v = dl_vpk::VpkArchive::open(GAME).unwrap();
+    let b = v.read(v.get("models/heroes_staging/haze/haze.vmdl_c").unwrap()).unwrap();
+    let o = offer(&b).unwrap();
+    let bone = o.bones.iter().find(|x| x.cloth.is_none() && !x.body).unwrap().name.clone();
+    let c: AddChain = serde_json::from_value(serde_json::json!({ "bones": [bone], "spring": 60, "damping": 4, "spring2": 66, "damping2": 5, "sag": 40, "bounce": 77, "bounce_damping": 6, "bounce_max": 2 })).unwrap();
+    let out = add(&b, &[c], &[], &donors(&v)).unwrap();
+    let fe = fe_value(&out).unwrap();
+    let j = &list(&fe, "m_JiggleBones")[0];
+    let j = get(j, "m_jiggleBone").unwrap();
+    for (k, want) in [("m_nFlags", 113.0), ("m_flTipMass", 40.0), ("m_flYawStiffness", 60.0), ("m_flPitchStiffness", 66.0), ("m_flPitchDamping", 5.0), ("m_flBaseStiffness", 77.0), ("m_flBaseDamping", 6.0), ("m_flBaseMinLeft", -2.0), ("m_flBaseMaxUp", 2.0)] {
+        assert!((float(get(j, k).unwrap()) - want).abs() < 1e-4, "{k}");
+    }
+    let (_, e) = extras(&out);
+    assert_eq!(serde_json::to_value(&e[0]).unwrap()["bounce_max"], 2.0);
+    if let Ok(d) = std::env::var("DF_DUMP") {
+        std::fs::write(format!("{d}/v_jigopts.vmdl_c"), &out).unwrap();
+    }
+}

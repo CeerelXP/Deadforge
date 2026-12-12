@@ -32,7 +32,7 @@ export type GlOptions = {
   pitch: number; // degrees
   extent: { h: number; up: number; down: number };
   /** Applied to a particle's color (0..255) in the recolored view. */
-  recolor: (c: Rgb) => Rgb;
+  recolor: (c: Rgb, age01: number) => Rgb;
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -351,7 +351,7 @@ export class GlView {
         // The color scale may be stored 0..1 or 0..255; either way the light's color stays a color (0..255).
         const sc = Rn.lightColor ? (Rn.lightColor.some((x) => x > 1) ? Rn.lightColor.map((x) => x / 255) : Rn.lightColor) : [1, 1, 1];
         const base = [lk.c[0] * sc[0], lk.c[1] * sc[1], lk.c[2] * sc[2]].map((x) => Math.max(0, Math.min(255, Math.round(x)))) as Rgb;
-        const c = recolored ? o.recolor(base) : base;
+        const c = recolored ? o.recolor(base, lk.age01) : base;
         lights.push({ p: [p.x, p.y, p.z], c: mul([lin(c[0]), lin(c[1]), lin(c[2])], Rn.lightIntensity), r: Math.max(1, lk.r * Rn.lightRadius) });
       }
     }
@@ -423,7 +423,7 @@ export class GlView {
       const d = this.data;
       const colorOf = (lk: Look, pos: V3): [number, number, number] => {
         const base: Rgb = [Math.min(255, Math.round(lk.c[0])), Math.min(255, Math.round(lk.c[1])), Math.min(255, Math.round(lk.c[2]))];
-        const c = recolored ? o.recolor(base) : base;
+        const c = recolored ? o.recolor(base, lk.age01) : base;
         // Smoke and debris are lit by the level (and the effect's own lights); glows light themselves.
         const k = glow * (Rn.additive ? 1 : 1.6 + lightAt(pos));
         return [lin(c[0]) * k, lin(c[1]) * k, lin(c[2]) * k];

@@ -1,5 +1,5 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
-import { AudioLines, Clapperboard, FolderOpen, House, Image as ImageIcon, LayoutGrid, PackageOpen, Palette, Settings as SettingsIcon, type LucideIcon } from "lucide-react";
+import { AudioLines, Clapperboard, FolderOpen, House, Image as ImageIcon, LayoutGrid, PackageOpen, Palette, Settings as SettingsIcon, Wind, type LucideIcon } from "lucide-react";
 import Browser, { type Opened, type OpenRequest } from "./pages/Browser";
 import Home from "./pages/Home";
 import logoUrl from "./assets/logo.png";
@@ -8,6 +8,7 @@ import Placeholder from "./pages/Placeholder";
 import VfxRecolor from "./pages/VfxRecolor";
 import Animations from "./pages/Animations";
 import Images from "./pages/Images";
+import Physics from "./pages/Physics";
 import Extractor from "./pages/Extractor";
 import Settings from "./pages/Settings";
 import Library from "./pages/Library";
@@ -16,6 +17,10 @@ import Snow, { THEME_PARTICLES } from "./components/Snow";
 import Ritoshark from "./components/Ritoshark";
 import Welcome from "./components/Welcome";
 import EditBar from "./components/EditBar";
+import ContextMenu from "./components/ContextMenu";
+import SideTools from "./components/SideTools";
+import { CacheAsk, CacheStatus } from "./components/GameCache";
+import { beginCache, useCache } from "./lib/gameCache";
 import KofiButton from "./components/KofiButton";
 import { getSettings, memory, remember, setSettings, useSettings } from "./lib/settings";
 // three.js is big; only the viewer window needs it.
@@ -33,7 +38,7 @@ function isViewerWindow() {
 }
 const VIEWER = isViewerWindow();
 
-type PageId = "home" | "browser" | "voicelines" | "vfx" | "anims" | "images" | "extract" | "mods" | "settings";
+type PageId = "home" | "browser" | "voicelines" | "vfx" | "anims" | "images" | "physics" | "extract" | "mods" | "settings";
 
 const PAGES: { id: PageId; label: string; hint: string; needsVpk: boolean; ready: boolean; blurb?: string }[] = [
   { id: "home", label: "Home", hint: "Start here", needsVpk: false, ready: true },
@@ -42,6 +47,7 @@ const PAGES: { id: PageId; label: string; hint: string; needsVpk: boolean; ready
   { id: "vfx", label: "Recolor", hint: "Change ability effect colors", needsVpk: true, ready: true },
   { id: "anims", label: "Animations", hint: "See and swap what plays when", needsVpk: true, ready: true },
   { id: "images", label: "Icons & HUD", hint: "Change hero icons, HUD and item images", needsVpk: true, ready: true },
+  { id: "physics", label: "Physics", hint: "Tune hair and cloth physics with a live preview", needsVpk: true, ready: true },
   { id: "extract", label: "Extractor", hint: "Get game models out for Blender", needsVpk: false, ready: true },
   { id: "mods", label: "Mod Library", hint: "Name, thumbnail and credit your mods", needsVpk: false, ready: true },
   { id: "settings", label: "Settings", hint: "Themes, size, memory", needsVpk: false, ready: true },
@@ -55,6 +61,7 @@ const ICONS: Record<PageId, LucideIcon> = {
   vfx: Palette,
   anims: Clapperboard,
   images: ImageIcon,
+  physics: Wind,
   extract: PackageOpen,
   mods: LayoutGrid,
   settings: SettingsIcon,
@@ -88,6 +95,10 @@ function MainApp() {
   const [welcoming, setWelcoming] = useState(() => settings.welcome || !settings.userName);
   const [page, setPage] = useState<PageId>(() => (!welcoming && settings.rememberPage ? startPage() : "home"));
   const [touring, setTouring] = useState(false);
+  const cache = useCache();
+  // Asked once, after the greeting and before the tour; only when the game is on this computer.
+  const asking = !welcoming && !!cache && cache.game && cache.mode === null;
+  useEffect(() => void beginCache().catch(console.error), []);
   const [openReq, setOpenReq] = useState<OpenRequest>({ n: 0 });
   // Bumped whenever the opened VPK or its game layer changes, so pages reload.
   const [epoch, setEpoch] = useState(0);
@@ -121,6 +132,23 @@ function MainApp() {
     setTouring(false);
     setSettings({ tutorialDone: true });
   };
+  /** Open a VPK without leaving the page (Home and Browser show the browser). */
+  const openHere = (path?: string) => {
+    if (page === "home") go("browser");
+    setOpenReq((r) => ({ n: r.n + 1, path }));
+  };
+  const openRef = useRef(openHere);
+  openRef.current = openHere;
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        openRef.current();
+      }
+    };
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  }, []);
   // Pages that edit a mod are only built once a VPK is open (they cost nothing until then).
   const show = (id: PageId) => visited.has(id) && opened != null;
 
@@ -158,13 +186,20 @@ function MainApp() {
             data-tour={p.id}
             className={"nav" + (p.id === page ? " active" : "") + (!p.ready ? " later" : "")}
             onClick={() => go(p.id)}
-            title={p.needsVpk && !opened ? "Open a VPK first (VPK Browser)" : p.hint}
+            title={p.needsVpk && !opened ? "Open a VPK first" : p.hint}
           >
             <Icon id={p.id} />
             <span className="nav-label">{p.label}</span>
             <span className="nav-hint">{p.hint}</span>
           </button>
         ))}
+        <SideTools opened={opened} epoch={epoch} openVpk={openHere} />
+        <CacheStatus
+          onClick={() => {
+            go("settings");
+            setTimeout(() => document.getElementById("game-cache")?.scrollIntoView({ behavior: "smooth", block: "center" }), 100);
+          }}
+        />
         <div className="side-foot" data-tour="opened">
           <div className="side-foot-title">
             <span className={"dot" + (opened ? " on" : "")} />
@@ -181,7 +216,7 @@ function MainApp() {
               </div>
             </>
           ) : (
-            <div className="muted small">None yet. Open one in the VPK Browser.</div>
+            <div className="muted small">None yet.</div>
           )}
         </div>
       </nav>
@@ -229,6 +264,11 @@ function MainApp() {
             <Images active={page === "images"} epoch={epoch} />
           </div>
         )}
+        {show("physics") && (
+          <div className="page" hidden={page !== "physics"}>
+            <Physics active={page === "physics"} epoch={epoch} />
+          </div>
+        )}
         {visited.has("extract") && (
           <div className="page" hidden={page !== "extract"}>
             <Extractor active={page === "extract"} />
@@ -239,8 +279,8 @@ function MainApp() {
             <div className="empty-card">
               <h1>{current.label}</h1>
               <p>{current.hint}. First open the mod you want to change.</p>
-              <button className="primary" onClick={() => go("browser")}>
-                Go to VPK Browser
+              <button className="primary" onClick={() => openHere()}>
+                Open VPK…
               </button>
             </div>
           </div>
@@ -259,12 +299,14 @@ function MainApp() {
         {page === "settings" && <Settings startTour={() => setTouring(true)} />}
         {!current.ready && <Placeholder title={current.label} blurb={current.blurb ?? ""} />}
       </main>
-      {touring && <Tour onDone={endTour} />}
+      {asking && <CacheAsk />}
+      {touring && !asking && <Tour onDone={endTour} />}
       {welcoming && <Welcome onContinue={() => closeWelcome(true)} onNew={() => closeWelcome(false)} />}
       {THEME_PARTICLES[settings.theme] && settings.effects && !settings.reduceMotion && <Snow kind={THEME_PARTICLES[settings.theme]} />}
       <Ritoshark />
       <EditBar epoch={epoch} opened={opened != null} />
       <KofiButton />
+      <ContextMenu />
     </div>
   );
 }

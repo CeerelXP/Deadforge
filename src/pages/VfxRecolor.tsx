@@ -1,11 +1,13 @@
+import { filesToVpk } from "../lib/extract";
 import { useEffect, useMemo, useState } from "react";
 import { invoke, useExternalEdits } from "../lib/edits";
+import { useUndoable } from "../lib/undo";
 import { heroLabel, useHeroNames } from "../lib/heroes";
 import ColorPicker from "../components/ColorPicker";
 import ColorChangeWheel from "../components/ColorChangeWheel";
 import EffectPreview from "../components/EffectPreview";
 import GameTest from "../components/GameTest";
-import { applyRecolor, css, rgbToHsv, toHex, tweaked, type Recolor, type Rgb, type Tweak } from "../vfx/color";
+import { applyRecolor, css, heatRange, PALETTES, parseHex, rgbToHsv, toHex, tweaked, type HeatBy, type Recolor, type Rgb, type Tweak } from "../vfx/color";
 import type { ColorSlot } from "../types";
 
 type Row = { path: string; size: number; origin: string; hero: string | null; colors: number | null; error: string | null };
@@ -43,11 +45,16 @@ export default function VfxEditor({ active, epoch }: { active: boolean; epoch: n
   const [saving, setSaving] = useState(false);
 
   // How the colors change: shift sliders, or move everything to a picked color.
-  const [mode, setMode] = useState<"shift" | "pick">("shift");
-  const [t, setT] = useState<Tweak>({ hue: 0, sat: 1, val: 1 });
-  const [picked, setPicked] = useState<Rgb>([255, 80, 40]);
-  const [keepBrightness, setKeepBrightness] = useState(true);
-  const recolor: Recolor = mode === "shift" ? { mode: "shift", t } : { mode: "pick", color: picked, keepBrightness };
+  const [mode, setMode] = useUndoable<"shift" | "pick" | "palette">("shift", "recolor mode");
+  // Palette: every color moves to the palette by how hot or cold it is (hottest = first color).
+  const [palette, setPalette] = useUndoable<Rgb[]>(PALETTES[2].colors, "palette");
+  const [heatBy, setHeatBy] = useUndoable<HeatBy>("bright", "palette");
+  const [t, setT] = useUndoable<Tweak>({ hue: 0, sat: 1, val: 1 }, "color change");
+  const [picked, setPicked] = useUndoable<Rgb>([255, 80, 40], "color");
+  const [keepBrightness, setKeepBrightness] = useUndoable(true, "brightness");
+  // The effect's coldest and hottest colors, so the palette spans all of it.
+  const [heatLo, heatHi] = heatRange(layerSlots.map((x) => x.rgb as Rgb), heatBy);
+  const recolor: Recolor = mode === "shift" ? { mode: "shift", t } : mode === "palette" ? { mode: "palette", colors: palette, by: heatBy, lo: heatLo, hi: heatHi, keepBrightness } : { mode: "pick", color: picked, keepBrightness };
 
   // Preview controls
   const [playing, setPlaying] = useState(true);
@@ -213,7 +220,7 @@ export default function VfxEditor({ active, epoch }: { active: boolean; epoch: n
     return () => clearTimeout(id);
   }, [recolorKey]);
 
-  const changed = mode === "pick" || t.hue !== 0 || t.sat !== 1 || t.val !== 1;
+  const changed = mode !== "shift" || t.hue !== 0 || t.sat !== 1 || t.val !== 1;
 
   const here = layerPaths.length ? layerPaths : file ? [file] : [];
   const savedHere = here.filter((p) => saved.has(p)).length;
@@ -245,8 +252,11 @@ export default function VfxEditor({ active, epoch }: { active: boolean; epoch: n
       <div className="vfx-modes">
         <button className={mode === "shift" ? "on" : ""} onClick={() => setMode("shift")}>Shift all colors</button>
         <button className={mode === "pick" ? "on" : ""} onClick={() => setMode("pick")}>Make it one color</button>
+        <button className={mode === "palette" ? "on" : ""} onClick={() => setMode("palette")} title="Hot parts of the effect take the first color, cold parts the last">Palette (by temperature)</button>
       </div>
-      {mode === "shift" ? (
+      {mode === "palette" ? (
+        <PaletteEditor colors={palette} onChange={setPalette} by={heatBy} onBy={setHeatBy} keep={keepBrightness} onKeep={setKeepBrightness} />
+      ) : mode === "shift" ? (
         <div className="vfx-tweak">
           <label>
             <span>Hue <b>{t.hue > 0 ? "+" : ""}{t.hue}°</b></span>
@@ -423,6 +433,7 @@ export default function VfxEditor({ active, epoch }: { active: boolean; epoch: n
                     >
                       {hiddenHere ? "Hidden in game ✓" : "Hide in game"}
                     </button>
+                    {saved.size > 0 && <button onClick={() => void filesToVpk("recolor", { paths: [...saved.keys()] })} title="Every effect you recolored, in a VPK of its own">Extract to VPK…</button>}
                     {savedHere > 0 && <button onClick={() => revert(here)}>Undo for this effect</button>}
                     {saved.size > 0 && <button onClick={() => revert(null)}>Undo all ({saved.size})</button>}
                   </div>
@@ -520,5 +531,57 @@ function Tile({ path, recolor, saved, onOpen }: { path: string; recolor: Recolor
         {prettyName(path)} {saved && <span className="tag ok">saved</span>}
       </span>
     </button>
+  );
+}
+
+/** A palette like a paint tool's: color bars (click to change), how many, and how "hot" is judged. */
+function PaletteEditor({ colors, onChange, by, onBy, keep, onKeep }: { colors: Rgb[]; onChange: (c: Rgb[]) => void; by: HeatBy; onBy: (b: HeatBy) => void; keep: boolean; onKeep: (k: boolean) => void }) {
+  const setCount = (n: number) => {
+    if (n === colors.length) return;
+    if (n < colors.length) return onChange(colors.slice(0, n));
+    // New bars continue the palette: a blend toward the last color.
+    const out = [...colors];
+    while (out.length < n) {
+      const last = out[out.length - 1] ?? [255, 255, 255];
+      out.push(last.map((x) => Math.round(x * 0.6)) as Rgb);
+    }
+    onChange(out);
+  };
+  return (
+    <div className="pal">
+      <div className="pal-bars">
+        {colors.map((c, i) => (
+          <label key={i} className="pal-bar" style={{ background: css(c) }} title={i === 0 ? "Hottest parts" : i === colors.length - 1 ? "Coldest parts" : "In between"}>
+            <input type="color" value={toHex(c)} onChange={(e) => onChange(colors.map((x, j) => (j === i ? (parseHex(e.target.value) ?? x) : x)))} />
+          </label>
+        ))}
+      </div>
+      <div className="pal-ends muted small">
+        <span>hot</span>
+        <span>cold</span>
+      </div>
+      <div className="pal-row">
+        <span className="pal-count">Colors: {colors.length}</span>
+        <input type="range" min={1} max={8} step={1} value={colors.length} onChange={(e) => setCount(+e.target.value)} />
+        <select value={by} onChange={(e) => onBy(e.target.value as HeatBy)} title="How the effect's colors are judged hot or cold">
+          <option value="bright">Hot = bright</option>
+          <option value="warm">Hot = warm (red, orange)</option>
+        </select>
+        <button className="ghost small" onClick={() => onChange([...colors].reverse())} title="Swap hot and cold">
+          Reverse
+        </button>
+      </div>
+      <div className="pal-presets">
+        {PALETTES.map((p) => (
+          <button key={p.name} className="chip" onClick={() => onChange(p.colors)}>
+            <span className="pal-swatch" style={{ background: `linear-gradient(90deg, ${p.colors.map(css).join(", ")})` }} />
+            {p.name}
+          </button>
+        ))}
+      </div>
+      <label className="vfx-check">
+        <input type="checkbox" checked={keep} onChange={(e) => onKeep(e.target.checked)} /> keep each color's own brightness
+      </label>
+    </div>
   );
 }

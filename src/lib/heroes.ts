@@ -18,6 +18,21 @@ export function heroNames(): Promise<Record<string, string>> {
   return cache;
 }
 
+// Images and abilities sometimes use a hero's older code name.
+const OLD: Record<string, string> = { bull: "atlas", archer: "orion", talon: "orion", engineer: "forge", digger: "krill", sumo: "dynamo", spectre: "ghost", geist: "ghost", kali: "viper", chess: "chessmaster", theboss: "yakuza", generic: "genericperson" };
+const FACE: Record<string, string> = { atlas: "bull", orion: "archer", forge: "engineer", krill: "digger", dynamo: "sumo", ghost: "spectre", viper: "kali" };
+const plain = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+/** A hero's code name from any name their files go by ("bull", "abrams" and "atlas" are all "atlas"). */
+export function heroCode(x: string, names: Record<string, string>): string {
+  const c = x.toLowerCase().replace(/_v\d+$/, "");
+  if (OLD[c]) return OLD[c];
+  if (names[c]) return c;
+  return Object.entries(names).find(([, v]) => plain(v) === plain(c))?.[0] ?? c;
+}
+/** The name a hero's portraits go by. */
+export const heroFace = (code: string) => FACE[code] ?? code;
+
 export function useHeroNames(): Record<string, string> {
   const [m, setM] = useState<Record<string, string>>({});
   useEffect(() => {

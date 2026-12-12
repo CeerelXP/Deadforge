@@ -1,0 +1,130 @@
+// One undo history for the whole app: the mod's edits (kept by the backend) and changes on a
+// page that are not saved yet (sliders, added physics, colors), in the order they were made.
+import { useCallback, useEffect, useRef, useState } from "react";
+
+type Step = { label: string; owner: object; undo: () => void; redo: () => void };
+/** null = an edit the backend remembers. */
+type Entry = Step | null;
+
+let done: Entry[] = [];
+let undone: Entry[] = [];
+const LIMIT = 200;
+
+const changed = () => window.dispatchEvent(new Event("df-undo"));
+const push = (e: Entry) => {
+  done.push(e);
+  if (done.length > LIMIT) done.shift();
+  undone = [];
+  changed();
+};
+
+/** A change to the mod's edits was made. */
+export const noteEdit = () => push(null);
+/** A change on a page that can be taken back. */
+export const pushStep = (s: Step) => push(s);
+/** Forget the steps of a page (it shows something else now); all of them without an owner. */
+export function forgetSteps(owner?: object) {
+  const keep = (e: Entry) => owner !== undefined && (e === null || e.owner !== owner);
+  done = done.filter(keep);
+  undone = undone.filter(keep);
+  changed();
+}
+
+export type Backend = { undo: () => Promise<string | null>; redo: () => Promise<string | null> };
+
+export async function undoStep(b: Backend): Promise<string | null> {
+  const e = done.pop();
+  // Edits made before this list began (a reload) are still known to the backend.
+  if (e === undefined || e === null) {
+    const l = await b.undo();
+    if (l) undone.push(null);
+    changed();
+    return l;
+  }
+  e.undo();
+  undone.push(e);
+  changed();
+  return e.label;
+}
+export async function redoStep(b: Backend): Promise<string | null> {
+  const e = undone.pop();
+  if (e === undefined) return null;
+  if (e === null) {
+    const l = await b.redo();
+    if (l) done.push(null);
+    changed();
+    return l;
+  }
+  e.redo();
+  done.push(e);
+  changed();
+  return e.label;
+}
+/** What the next undo and redo are: a page step's name, "edit", or null. */
+export const peek = () => {
+  const name = (e: Entry | undefined) => (e === undefined ? null : e === null ? "edit" : e.label);
+  return { undo: name(done[done.length - 1]), redo: name(undone[undone.length - 1]) };
+};
+export function useUndoPeek() {
+  const [p, setP] = useState(peek);
+  useEffect(() => {
+    const f = () => setP(peek());
+    window.addEventListener("df-undo", f);
+    return () => window.removeEventListener("df-undo", f);
+  }, []);
+  return p;
+}
+
+/**
+ * State whose changes can be undone. Changes close together (dragging a slider) are one step.
+ * The third value sets it without a step and forgets its history (something else was opened).
+ */
+export function useUndoable<T>(first: T | (() => T), label: string): [T, (v: T | ((cur: T) => T)) => void, (v: T) => void] {
+  const [value, setValue] = useState<T>(first);
+  const now = useRef(value);
+  const me = useRef({}).current;
+  const last = useRef({ at: 0, step: null as { to: T } | null });
+  const put = useCallback((v: T) => {
+    now.current = v;
+    setValue(v);
+  }, []);
+  const set = useCallback(
+    (v: T | ((cur: T) => T)) => {
+      const from = now.current;
+      const to = typeof v === "function" ? (v as (cur: T) => T)(from) : v;
+      if (Object.is(from, to) || JSON.stringify(from) === JSON.stringify(to)) return;
+      const t = Date.now();
+      const top = done[done.length - 1];
+      if (last.current.step && t - last.current.at < 600 && top && top.owner === me) {
+        last.current.step.to = to;
+      } else {
+        const step = { to };
+        last.current.step = step;
+        pushStep({
+          label,
+          owner: me,
+          undo: () => {
+            last.current.step = null;
+            put(from);
+          },
+          redo: () => {
+            last.current.step = null;
+            put(step.to);
+          },
+        });
+      }
+      last.current.at = t;
+      put(to);
+    },
+    [label, me, put],
+  );
+  const reset = useCallback(
+    (v: T) => {
+      last.current.step = null;
+      forgetSteps(me);
+      put(v);
+    },
+    [me, put],
+  );
+  return [value, set, reset];
+}

@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 
 /** App themes: id, name, a few words, and the swatch colors shown in Settings. */
 export const THEMES: { id: string; name: string; blurb: string; swatch: [string, string, string] }[] = [
-  { id: "deadforge", name: "Deadforge", blurb: "The default purple", swatch: ["#0b0a0f", "#783cb5", "#c084fc"] },
+  { id: "celestial", name: "Celestial", blurb: "The divine skin theme", swatch: ["#0b0a0f", "#783cb5", "#c084fc"] },
   { id: "deadlock", name: "Deadlock", blurb: "Brass, copper and old paper", swatch: ["#100d09", "#b8692e", "#e8c27a"] },
   { id: "christmas", name: "Christmas", blurb: "Red, pine green, gold and snow", swatch: ["#08110d", "#c8303c", "#f3c969"] },
   { id: "league", name: "League", blurb: "Navy, gold and a touch of teal", swatch: ["#010a13", "#c8aa6e", "#0ac8b9"] },
@@ -53,7 +53,7 @@ export type Settings = {
 };
 
 const DEFAULTS: Settings = {
-  theme: "deadforge",
+  theme: "celestial",
   layout: "classic",
   density: "comfortable",
   corners: "round",
@@ -71,7 +71,9 @@ const KEY = "dl.settings";
 function load(): Settings {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? "{}");
-    return { ...DEFAULTS, ...(v && typeof v === "object" ? v : {}) };
+    const s = { ...DEFAULTS, ...(v && typeof v === "object" ? v : {}) };
+    if (s.theme === "deadforge") s.theme = "celestial"; // its name before
+    return s;
   } catch {
     return { ...DEFAULTS };
   }
@@ -83,7 +85,7 @@ const listeners = new Set<() => void>();
 /** Put the theme, size and motion settings on the page. */
 export function applySettings(s: Settings = current) {
   const el = document.documentElement;
-  el.dataset.theme = THEMES.some((t) => t.id === s.theme) ? s.theme : "deadforge";
+  el.dataset.theme = THEMES.some((t) => t.id === s.theme) ? s.theme : "celestial";
   el.dataset.layout = LAYOUTS.some((l) => l.id === s.layout) ? s.layout : "classic";
   el.dataset.density = s.density === "compact" ? "compact" : "comfortable";
   el.dataset.corners = s.corners === "sharp" ? "sharp" : "round";

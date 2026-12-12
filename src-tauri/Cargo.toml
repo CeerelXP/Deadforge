@@ -1,6 +1,6 @@
 [package]
 name = "deadlock-tool"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 # Standalone workspace root so it does not join the root workspace.
@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dl-vpk = { path = "../crates/dl-vpk" }
 dl-preview = { path = "../crates/dl-preview" }
+morphic = { git = "https://github.com/Slush97/vpkmerge", rev = "df03da47af66cf914f80adfa166c61982acd78a2" }
 dl-voice = { path = "../crates/dl-voice" }
 dl-vfx = { path = "../crates/dl-vfx" }
 base64 = "0.22"

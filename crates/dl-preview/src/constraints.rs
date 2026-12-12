@@ -5,9 +5,9 @@
 //! bone through constraints stored in the model's key values (`BoneConstraintList`, bones named
 //! by a hash). Without them a viewer only moves the root, so the clip seems not to play.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoneConstraint {
     /// `orient`, `point` or `parent` (what the slave copies from the target).
     pub kind: String,

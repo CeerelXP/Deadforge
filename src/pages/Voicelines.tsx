@@ -1,5 +1,9 @@
 import GameTest from "../components/GameTest";
 import SoundLibrary, { SOUND_MIME } from "../components/SoundLibrary";
+import HeroFace from "../components/HeroFace";
+import { openMenu, type MenuItem } from "../components/ContextMenu";
+import { toast } from "../lib/toast";
+import { AudioLines, ChevronDown, ChevronRight, Copy, Download, FolderInput, MoreHorizontal, Pause, Play, Repeat, RotateCcw, Search, SkipBack, SkipForward, Upload, Volume2, VolumeX, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke, useExternalEdits } from "../lib/edits";
 import { heroLabel, useHeroNames } from "../lib/heroes";
@@ -84,6 +88,13 @@ export default function Voicelines({ active, epoch }: { active: boolean; epoch: 
   const [now, setNow] = useState<Now>(null);
   const [playError, setPlayError] = useState("");
   const [autoNext, setAutoNext] = useState(false);
+  const [volume, setVolume] = useState(() => Number(localStorage.getItem("df.voice.volume") ?? 0.9));
+  const listRef = useRef<HTMLDivElement>(null);
+  const [cursor, setCursor] = useState<string | null>(null); // row the keyboard is on
+  useEffect(() => {
+    if (audio.current) audio.current.volume = volume;
+    localStorage.setItem("df.voice.volume", String(volume));
+  }, [volume]);
   const [time, setTime] = useState({ t: 0, d: 0, playing: false });
   const audio = useRef<HTMLAudioElement | null>(null);
   const urlRef = useRef<string | null>(null);
@@ -229,7 +240,7 @@ export default function Voicelines({ active, epoch }: { active: boolean; epoch: 
     invoke<VoiceInfo>("voice_set_scope", { heroes })
       .then((i) => {
         applyInfo(i);
-        setFilter((f) => ({ ...f, hero: null }));
+        setFilter((f) => ({ ...f, hero: null, topic: null }));
       })
       .catch((e) => setLoadError(String(e)));
 
@@ -472,6 +483,7 @@ You can undo it with Reset on the branch.`,
   useEffect(() => {
     const a = new Audio();
     audio.current = a;
+    a.volume = Number(localStorage.getItem("df.voice.volume") ?? 0.9);
     const sync = () => setTime({ t: a.currentTime, d: isFinite(a.duration) ? a.duration : 0, playing: !a.paused && !a.ended });
     a.addEventListener("timeupdate", sync);
     a.addEventListener("play", sync);
@@ -521,6 +533,52 @@ You can undo it with Reset on the branch.`,
     if (!a || !now) return;
     if (a.paused) void a.play();
     else a.pause();
+  };
+
+  /** The line before or after the one playing. */
+  const skip = (by: 1 | -1) => {
+    let i = rows.findIndex((r) => r.event === now?.line.event && r.source === now.line.source);
+    for (i += by; i >= 0 && i < rows.length; i += by)
+      if (rows[i].clips.length) return void play(rows[i], rows[i].clips[0]);
+  };
+  const rowId = (r: VoiceLine, scope = "") => scope + "|" + r.event + r.source;
+  /** Arrows walk the list, Space plays, Enter opens, M mutes, R replaces. */
+  const onKeys = (e: React.KeyboardEvent) => {
+    if (/^(INPUT|SELECT|BUTTON|TEXTAREA)$/.test((e.target as HTMLElement).tagName) || e.ctrlKey || e.metaKey || e.altKey || view !== "list") return;
+    const i = rows.findIndex((r) => rowId(r) === cursor);
+    const r = rows[i];
+    const k = e.key.toLowerCase();
+    if (k === "arrowdown" || k === "arrowup") {
+      const j = Math.max(0, Math.min(rows.length - 1, i + (k === "arrowdown" ? 1 : -1)));
+      if (!rows[j]) return;
+      setCursor(rowId(rows[j]));
+      listRef.current?.querySelector(`[data-row="${CSS.escape(rowId(rows[j]))}"]`)?.scrollIntoView({ block: "nearest" });
+    } else if (k === " ") {
+      if (r?.clips.length && r.event !== now?.line.event) void play(r, r.clips[0]);
+      else toggle();
+    } else if (!r) return;
+    else if (k === "enter") setOpenRow((o) => (o === cursor ? null : cursor));
+    else if (k === "m" && r.clips.length && !busy) void muteClips(r.clips, !r.clips.every((c) => edited.get(c) === true));
+    else if (k === "r" && r.clips.length && !busy) void replaceClips(r.clips);
+    else return;
+    e.preventDefault();
+  };
+  const rowMenu = (e: React.MouseEvent, r: VoiceLine) => {
+    const muted = r.clips.length > 0 && r.clips.every((c) => edited.get(c) === true);
+    const changed = r.clips.filter((c) => edited.has(c));
+    const n = r.clips.length;
+    const items: MenuItem[] = [
+      { title: r.label || r.event },
+      { label: "Play", icon: Play, keys: "Space", off: !n, run: () => void play(r, r.clips[0]) },
+      { label: n > 1 ? `Replace all ${n} takes…` : "Replace…", icon: Upload, keys: "R", off: !n || busy, run: () => void replaceClips(r.clips) },
+      { label: muted ? "Unmute" : "Mute", icon: muted ? Volume2 : VolumeX, keys: "M", off: !n || busy, run: () => void muteClips(r.clips, !muted) },
+      { label: "Back to the original", icon: RotateCcw, off: !changed.length, run: () => void revertClips(changed) },
+      "line",
+      { label: "Save as MP3…", icon: Download, off: !n, run: () => void saveClip(r.clips[0]) },
+      { label: "Find lines like it", icon: Search, run: () => set({ text: "", hero: r.hero, group: r.group, sub: r.sub || null, topic: r.topic }) },
+      { label: "Copy event name", icon: Copy, run: () => void navigator.clipboard?.writeText(r.event).then(() => toast("Copied")) },
+    ];
+    openMenu(e, items);
   };
 
   const set = (patch: Partial<VoiceFilter>) => setFilter((f) => ({ ...f, ...patch }));
@@ -574,7 +632,7 @@ You can undo it with Reset on the branch.`,
         {...{ [BRANCH_ATTR]: dropJson }}
         title="Drop one or more audio files here to replace every line in this branch"
       >
-        <button className="vo-twist" onClick={flip}>{open ? "▾" : "▸"}</button>
+        <button className="vo-twist" onClick={flip} aria-label={open ? "Close" : "Open"}>{open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}</button>
         <span className="vo-branch-name" onClick={flip}>{name}</span>
         <span className="muted small">{info}</span>
         <button disabled={busy} title="Pick files to spread over every line here" onClick={() => pickForBranch(drop)}>
@@ -616,40 +674,49 @@ You can undo it with Reset on the branch.`,
     return (
       <div
         key={rowKey}
-        className={"vo-row" + (sel ? " sel" : "") + (dropOver === "c:" + lineDrop ? " drop" : "")}
+        data-row={rowKey}
+        className={"vo-row" + (sel ? " sel" : "") + (cursor === rowKey ? " cur" : "") + (open ? " open" : "") + (allMuted ? " muted" : "") + (anyReplaced ? " replaced" : "") + (dropOver === "c:" + lineDrop ? " drop" : "")}
+        onContextMenu={(e) => rowMenu(e, r)}
         {...(r.clips.length ? { [DROP_ATTR]: lineDrop } : {})}
       >
-        <div className="vo-line">
+        <div className="vo-line" onClick={() => setCursor(rowKey)} onDoubleClick={() => r.clips.length && play(r, r.clips[0])}>
           <button
-            className="vo-play"
+            className={"vo-play" + (sel && time.playing ? " on" : "")}
             disabled={!r.clips.length}
             title={r.clips.length ? "Play" : "No audio in this event"}
             onClick={() => (sel && time.playing ? toggle() : play(r, r.clips[0]))}
           >
-            {sel && time.playing ? "⏸" : "▶"}
+            {sel && time.playing ? <Pause size={14} /> : <Play size={14} />}
           </button>
-          <span className="vo-hero" title={r.hero ?? ""}>{heroLabel(r.hero, heroNames)}</span>
-          <span className="vo-label" onClick={() => setOpenRow(open ? null : rowKey)} title={r.event}>
-            {r.label || r.event}
-          </span>
-          <span className="tag">{groupName(r.group)}</span>
-          <span className="tag">{r.perspective}</span>
-          {facets.origins.length > 1 && <span className={"tag" + (r.origin === "mod" ? " warn" : "")}>{r.origin}</span>}
+          <HeroFace hero={r.hero} size={30} />
+          <div className="vo-text" onClick={() => setOpenRow(open ? null : rowKey)} title={r.event}>
+            <span className="vo-label">{r.label || r.event}</span>
+            <span className="vo-under">
+              {r.hero ? heroLabel(r.hero, heroNames) : "Everyone"} · {groupName(r.group)} · {r.perspective}
+              {r.clips.length > 1 && ` · ${r.clips.length} takes`}
+            </span>
+          </div>
+          {facets.origins.length > 1 && r.origin === "mod" && <span className="tag">in your mod</span>}
           {anyReplaced && <span className="tag warn">replaced</span>}
           {anyMuted && <span className="tag muted-tag">muted</span>}
-          {r.clips.length > 1 && <span className="tag">{r.clips.length} takes</span>}
-          <span className="muted small vo-dur">{dur(r.duration)}</span>
-          {r.clips.length > 0 && (
-            <button
-              className="vo-mute"
-              disabled={busy}
-              title={allMuted ? "Unmute this line" : "Mute this line (every take)"}
-              onClick={() => muteClips(r.clips, !allMuted)}
-            >
-              {allMuted ? "Unmute" : "Mute"}
+          <span className="vo-acts">
+            <button disabled={busy || !r.clips.length} title="Replace with your own sound" onClick={() => replaceClips(r.clips)}>
+              <Upload size={14} /> Replace
             </button>
-          )}
+            <button disabled={busy || !r.clips.length} title={allMuted ? "Unmute this line" : "Mute this line (every take)"} onClick={() => muteClips(r.clips, !allMuted)}>
+              {allMuted ? <Volume2 size={14} /> : <VolumeX size={14} />}
+            </button>
+            <button title="More (or right click)" aria-label="More" onClick={(e) => rowMenu(e, r)}>
+              <MoreHorizontal size={14} />
+            </button>
+          </span>
+          <span className="muted small vo-dur">{dur(r.duration)}</span>
         </div>
+        {sel && (
+          <div className="vo-prog">
+            <i style={{ width: `${time.d ? (time.t / time.d) * 100 : 0}%` }} />
+          </div>
+        )}
         {open && (
           <div className="vo-detail small">
             <div>
@@ -670,7 +737,7 @@ You can undo it with Reset on the branch.`,
               const st = edited.get(c);
               return (
                 <div key={c} className={"vo-clip" + (dropOver === "c:" + takeDrop ? " drop" : "")} {...{ [DROP_ATTR]: takeDrop }}>
-                  <button className="vo-play" onClick={() => play(r, c)}>▶</button>
+                  <button className="vo-play" title="Play this take" onClick={() => play(r, c)}><Play size={12} /></button>
                   <code title={c}>{c.split("/").slice(-2).join("/")}</code>
                   {st === false && <span className="tag warn">replaced</span>}
                   {st === true && <span className="tag muted-tag">muted</span>}
@@ -703,19 +770,22 @@ You can undo it with Reset on the branch.`,
     <div className="vo">
       <aside className="vo-filters">
         <h3 className="sec-title">Find lines</h3>
-        <input
-          className="vo-search"
-          placeholder="Search… (-word leaves lines out)"
-          value={filter.text}
-          onChange={(e) => set({ text: e.target.value })}
-        />
+        <label className="vo-search">
+          <Search size={14} />
+          <input placeholder="Search… (-word leaves lines out)" value={filter.text} onChange={(e) => set({ text: e.target.value })} />
+          {filter.text && (
+            <button className="ghost" aria-label="Clear" onClick={() => set({ text: "" })}>
+              <X size={13} />
+            </button>
+          )}
+        </label>
         {info?.scope && (
           <div className="vo-scope">
             <label className="small">Voicelines for (from your mod)</label>
             <div className="vo-chips">
               {info.scope.map((h) => (
                 <button key={h} className="on" title="Remove" onClick={() => setScope(info.scope!.filter((x) => x !== h))}>
-                  {heroLabel(h, heroNames)} ×
+                  <HeroFace hero={h} size={18} /> {heroLabel(h, heroNames)} <X size={11} />
                 </button>
               ))}
               {info.scope.length === 0 && (
@@ -737,25 +807,31 @@ You can undo it with Reset on the branch.`,
             </select>
           </div>
         )}
-        <label className="small">Hero</label>
-        <select value={filter.hero ?? ""} onChange={(e) => set({ hero: e.target.value || null })}>
-          <option value="">All heroes ({facets.heroes.length})</option>
-          {facets.heroes.map((h) => (
-            <option key={h.id} value={h.id}>
-              {heroLabel(h.id, heroNames)} ({h.count})
-            </option>
-          ))}
-        </select>
+        {facets.heroes.length > 1 && <>
+        <label className="small">Hero {filter.hero && <b>{heroLabel(filter.hero, heroNames)}</b>}</label>
+        <div className="vo-heroes">
+          <button className={"vo-face all" + (filter.hero ? "" : " on")} onClick={() => set({ hero: null, topic: null })} title="All heroes">
+            All
+          </button>
+          {[...facets.heroes]
+            .sort((x, y) => heroLabel(x.id, heroNames).localeCompare(heroLabel(y.id, heroNames)))
+            .map((h) => (
+              <button key={h.id} className={"vo-face" + (filter.hero === h.id ? " on" : "")} onClick={() => set({ hero: filter.hero === h.id ? null : h.id, topic: null })} title={`${heroLabel(h.id, heroNames)}: ${h.count.toLocaleString()} lines`}>
+                <HeroFace hero={h.id} size={34} />
+              </button>
+            ))}
+        </div>
+        </>}
         <label className="small">What</label>
         <div className="vo-chips">
-          <button className={filter.group == null ? "on" : ""} onClick={() => set({ group: null })}>
+          <button className={filter.group == null ? "on" : ""} onClick={() => set({ group: null, sub: null, topic: null })}>
             all
           </button>
           {facets.groups.map((f) => (
             <button
               key={f.id}
               className={filter.group === f.id ? "on" : ""}
-              onClick={() => set({ group: filter.group === f.id ? null : f.id, sub: null })}
+              onClick={() => set({ group: filter.group === f.id ? null : f.id, sub: null, topic: null })}
             >
               {groupName(f.id)} <span className="muted">{f.count}</span>
             </button>
@@ -829,27 +905,7 @@ You can undo it with Reset on the branch.`,
             Clear all filters
           </button>
         )}
-      <SoundLibrary onNote={(ok, text) => setNote({ ok, text })} />
-      <div className="vo-pack">
-          <h3 className="sec-title">Your changes</h3>
-          <p className="small">
-            <b>{replacedN}</b> clip{replacedN === 1 ? "" : "s"} replaced, <b>{mutedN}</b> muted.
-          </p>
-          {edited.size > 0 && !filter.edited && (
-            <button className="ghost small-btn" onClick={() => set({ edited: "any" })}>
-              Show only my edited lines
-            </button>
-          )}
-          <label className="small">
-            <input type="checkbox" checked={onlyEdits} onChange={(e) => setOnlyEdits(e.target.checked)} /> only my voice edits
-          </label>
-          <button disabled={busy || (onlyEdits && edited.size === 0)} onClick={packVpk} title="Save a VPK file anywhere, to share or install by hand">
-            Save as VPK file…
-          </button>
-          {note && <p className={"small " + (note.ok ? "" : "status")}>{note.text}</p>}
-        </div>
-        <GameTest refresh={edited.size} />
-        </aside>
+      </aside>
 
       <section className="vo-main">
         <div className="vo-count small muted">
@@ -860,10 +916,15 @@ You can undo it with Reset on the branch.`,
           <span title={`${facets.total.toLocaleString()} voice events${info?.scope ? " for the chosen heroes" : " in this VPK"}. “What” is guessed from the event name.`}>
             {matches.toLocaleString()} of {facets.total.toLocaleString()} lines
           </span>
+          {filter.topic && (
+            <button className="vo-topic-chip" onClick={() => set({ topic: null })} title="Show other lines again">
+              {filter.topic} <X size={11} />
+            </button>
+          )}
           {view === "list" && rows.length < matches && ` · showing ${rows.length}`}
-          <span className="vo-hint">{dragging ? "Drop on a line to replace it" : "Drag audio files onto a line to replace it"}</span>
+          <span className="vo-hint">{dragging ? "Drop on a line to replace it" : "Space plays, R replaces, M mutes"}</span>
         </div>
-        <div className={"vo-list" + (dragging ? " dragging" : "")}>
+        <div className={"vo-list" + (dragging ? " dragging" : "")} ref={listRef} tabIndex={0} onKeyDown={onKeys}>
           {view === "list" && (
             <>
               {rows.map((r) => renderRow(r, ""))}
@@ -929,9 +990,19 @@ You can undo it with Reset on the branch.`,
         </div>
 
         <div className="vo-bar">
-          <button onClick={toggle} disabled={!now}>{time.playing ? "⏸" : "▶"}</button>
+          <button onClick={() => skip(-1)} disabled={!now} title="Line before">
+            <SkipBack size={15} />
+          </button>
+          <button className="vo-big" onClick={toggle} disabled={!now} title={time.playing ? "Pause" : "Play"}>
+            {time.playing ? <Pause size={17} /> : <Play size={17} />}
+          </button>
+          <button onClick={() => skip(1)} disabled={!now} title="Next line">
+            <SkipForward size={15} />
+          </button>
+          {now ? <HeroFace hero={now.line.hero} size={32} /> : <span className="hero-face vo-idle"><AudioLines size={16} /></span>}
           <span className="vo-now">
-            {now ? `${now.line.hero ? heroLabel(now.line.hero, heroNames) : ""} · ${now.line.label}` : "Nothing playing"}
+            <b>{now ? now.line.label : "Nothing playing"}</b>
+            <span className="muted small">{now ? (now.line.hero ? heroLabel(now.line.hero, heroNames) : "Everyone") : "Press play on a line"}</span>
           </span>
           <input
             className="vo-scrub"
@@ -948,12 +1019,36 @@ You can undo it with Reset on the branch.`,
           <span className="small vo-time">
             {time.t.toFixed(1)} / {time.d.toFixed(1)}s
           </span>
-          <label className="small">
-            <input type="checkbox" checked={autoNext} onChange={(e) => setAutoNext(e.target.checked)} /> play next
-          </label>
+          <button className={autoNext ? "on" : ""} onClick={() => setAutoNext(!autoNext)} title="Keep playing, one line after another">
+            <Repeat size={15} />
+          </button>
+          <Volume2 size={15} className="muted" />
+          <input className="vo-vol" type="range" min={0} max={1} step={0.02} value={volume} title="Volume" onChange={(e) => setVolume(+e.target.value)} />
         </div>
         {playError && <p className="status small vo-err">Cannot play {playError}</p>}
       </section>
+      <aside className="vo-filters vo-right">
+      <SoundLibrary onNote={(ok, text) => setNote({ ok, text })} />
+      <div className="vo-pack">
+          <h3 className="sec-title">Your changes</h3>
+          <div className="vo-stats">
+            <button className={filter.edited === "replaced" ? "on" : ""} onClick={() => set({ edited: filter.edited === "replaced" ? null : "replaced" })} title="Show the replaced lines">
+              <Upload size={14} /> <b>{replacedN}</b> replaced
+            </button>
+            <button className={filter.edited === "muted" ? "on" : ""} onClick={() => set({ edited: filter.edited === "muted" ? null : "muted" })} title="Show the muted lines">
+              <VolumeX size={14} /> <b>{mutedN}</b> muted
+            </button>
+          </div>
+          <label className="small">
+            <input type="checkbox" checked={onlyEdits} onChange={(e) => setOnlyEdits(e.target.checked)} /> only my voice edits
+          </label>
+          <button disabled={busy || (onlyEdits && edited.size === 0)} onClick={packVpk} title="Save a VPK file anywhere, to share or install by hand">
+            <FolderInput size={14} /> Save as VPK file…
+          </button>
+          {note && <p className={"small " + (note.ok ? "" : "status")}>{note.text}</p>}
+        </div>
+        <GameTest refresh={edited.size} />
+        </aside>
     </div>
   );
 }

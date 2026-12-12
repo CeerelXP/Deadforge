@@ -5,6 +5,7 @@
 // tell the rest of the app that something changed.
 import { invoke as coreInvoke, type InvokeArgs, type InvokeOptions } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
+import { forgetSteps, noteEdit, redoStep, undoStep } from "./undo";
 
 const EDIT_LABELS: Record<string, string> = {
   voice_replace: "replace voiceline",
@@ -16,6 +17,7 @@ const EDIT_LABELS: Record<string, string> = {
   vfx_apply: "recolor",
   vfx_revert: "undo recolor",
   vfx_hide: "hide effect",
+  vfx_heat: "recolor",
   texture_alpha: "add transparency",
   texture_image: "replace image",
   texture_revert: "undo texture",
@@ -25,9 +27,11 @@ const EDIT_LABELS: Record<string, string> = {
   anim_loop: "change looping",
   model_replace: "replace model",
   model_revert: "undo model",
+  phys_apply: "tune physics",
+  phys_revert: "undo physics",
 };
 
-export type EditState = { edits: number; dirty: boolean; undo: string | null; saved: boolean };
+export type EditState = { edits: number; dirty: boolean; undo: string | null; redo?: string | null; saved: boolean };
 
 /** The app's edits changed (an edit, undo, save, restore). `external` = not by the page itself. */
 export function notifyEdits(external = false) {
@@ -40,10 +44,15 @@ export async function invoke<T>(cmd: string, args?: InvokeArgs, options?: Invoke
     const s = await coreInvoke<EditState>("edit_state").catch(() => null);
     if (s?.dirty) throw "Save your changes first (the Save button at the top, or Ctrl+S).";
   }
-  if (!label) return coreInvoke<T>(cmd, args, options);
+  if (!label) {
+    const r = await coreInvoke<T>(cmd, args, options);
+    if (cmd === "open_vpk") forgetSteps();
+    return r;
+  }
   await coreInvoke("undo_checkpoint", { label }).catch(() => {});
   try {
     const r = await coreInvoke<T>(cmd, args, options);
+    noteEdit();
     notifyEdits();
     return r;
   } catch (e) {
@@ -52,11 +61,15 @@ export async function invoke<T>(cmd: string, args?: InvokeArgs, options?: Invoke
   }
 }
 
-export async function undoLast(): Promise<string | null> {
-  const r = await coreInvoke<string | null>("undo");
+const backend = (cmd: "undo" | "redo") => async () => {
+  const r = await coreInvoke<string | null>(cmd);
   if (r) notifyEdits(true);
   return r;
-}
+};
+const history = { undo: backend("undo"), redo: backend("redo") };
+/** Take back the last change, on any page. Returns what it was. */
+export const undoLast = () => undoStep(history);
+export const redoLast = () => redoStep(history);
 
 export async function saveEdits(): Promise<EditState> {
   const r = await coreInvoke<EditState>("edits_save");
@@ -66,6 +79,7 @@ export async function saveEdits(): Promise<EditState> {
 
 export async function restoreEdits(): Promise<EditState> {
   const r = await coreInvoke<EditState>("edits_load");
+  noteEdit();
   notifyEdits(true);
   return r;
 }
@@ -98,4 +112,22 @@ export function useEditState(epoch = 0): EditState | null {
     };
   }, [epoch]);
   return s;
+}
+
+/** Several edits that count as one step for Ctrl+Z. */
+export async function invokeGroup(label: string, run: (call: typeof coreInvoke) => Promise<void>): Promise<void> {
+  await coreInvoke("undo_checkpoint", { label }).catch(() => {});
+  let done = false;
+  try {
+    await run((async (cmd: string, args?: InvokeArgs, options?: InvokeOptions) => {
+      const r = await coreInvoke(cmd, args, options);
+      if (cmd in EDIT_LABELS) done = true;
+      return r;
+    }) as typeof coreInvoke);
+  } finally {
+    if (done) {
+      noteEdit();
+      notifyEdits();
+    } else await coreInvoke("undo_discard").catch(() => {});
+  }
 }

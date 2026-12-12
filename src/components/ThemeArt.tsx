@@ -276,7 +276,7 @@ const ART: Record<string, () => JSX.Element> = {
   emerald: Gem,
   crimson: Blade,
   mono: Rings,
-  deadforge: Orbs,
+  celestial: Orbs,
 };
 
 /** The current theme's picture, for the Home banner. */

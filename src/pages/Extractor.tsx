@@ -1,8 +1,9 @@
+import { modelsToVpk } from "../lib/extract";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { Bone, Boxes, Check, Clapperboard, Download, FolderOpen, Image as ImageIcon, Layers, Plus, Search, Triangle, Users, X } from "lucide-react";
+import { Bone, Boxes, Check, Clapperboard, Download, FolderOpen, Image as ImageIcon, Layers, Plus, Search, Triangle, Users, X, PackagePlus } from "lucide-react";
 import { heroLabel, useHeroNames } from "../lib/heroes";
 import ModelPreview from "../components/ModelPreview";
 import Thumb from "../components/Thumb";
@@ -39,7 +40,7 @@ const saved = (): { pak?: string; out?: string; glb?: boolean; raw?: boolean } =
 const save = (p: object) => localStorage.setItem(KEY, JSON.stringify({ ...saved(), ...p }));
 
 /** The hero a model belongs to: models/heroes_staging/<hero>/... */
-const heroOf = (p: string) => /^models\/heroes[^/]*\/([^/]+)\//.exec(p)?.[1] ?? null;
+const heroOf = (p: string) => /^models\/heroes[^/]*\/([^/_][^/]*)\//.exec(p)?.[1] ?? null;
 /** Its portrait: panorama/images/heroes/<hero>_sm_psd (without _v2 and the like). */
 const portrait = (hero: string) => `panorama/images/heroes/${hero.replace(/_v\d+$/, "")}_sm_psd.vtex_c`;
 const fmt = (b: number) => (b > 1048576 ? (b / 1048576).toFixed(1) + " MB" : Math.max(1, Math.round(b / 1024)) + " KB");
@@ -112,7 +113,7 @@ export default function Extractor({ active }: { active: boolean }) {
 
   // Something to look at straight away.
   useEffect(() => {
-    if (rows.length && (!focus || !shown.some((m) => m.path === focus))) setFocus(rows[0].path);
+    if (rows.length && (!focus || !shown.some((m) => m.path === focus))) setFocus((rows.find((r) => !r.path.includes("/_")) ?? rows[0]).path);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [shown]);
 
@@ -244,7 +245,7 @@ export default function Extractor({ active }: { active: boolean }) {
 
         <section className="ex2-preview">
           {focus ? (
-            <FocusCard key={focus} path={focus} names={names} picked={picked.has(focus)} onPick={() => toggle(focus)} onExtract={() => extract([focus])} busy={!!progress} />
+            <FocusCard key={focus} path={focus} names={names} picked={picked.has(focus)} onPick={() => toggle(focus)} onExtract={() => extract([focus])} onVpk={() => void modelsToVpk(stem(focus), [focus])} busy={!!progress} />
           ) : (
             <div className="details-empty">
               <Boxes size={30} />
@@ -291,6 +292,9 @@ export default function Extractor({ active }: { active: boolean }) {
           <button className="primary" disabled={!picked.size || (!glb && !raw) || !!progress} onClick={() => extract([...picked])}>
             <Download size={14} /> {progress ? `Extracting ${Math.min(progress.i + 1, progress.n)} of ${progress.n}…` : `Extract ${picked.size || ""}`}
           </button>
+          <button disabled={!picked.size || !!progress} onClick={() => void modelsToVpk(picked.size === 1 ? stem([...picked][0]) : "models", [...picked])} title="The models with every material, texture and file they use, in one VPK">
+            <PackagePlus size={14} /> Extract to VPK…
+          </button>
           {progress && (
             <div className="ex2-bar">
               <span style={{ width: `${(progress.i / Math.max(1, progress.n)) * 100}%` }} />
@@ -323,6 +327,7 @@ function FocusCard({
   picked,
   onPick,
   onExtract,
+  onVpk,
   busy,
 }: {
   path: string;
@@ -330,6 +335,7 @@ function FocusCard({
   picked: boolean;
   onPick: () => void;
   onExtract: () => void;
+  onVpk: () => void;
   busy: boolean;
 }) {
   const [sum, setSum] = useState<Summary | null>(null);
@@ -382,6 +388,9 @@ function FocusCard({
         </button>
         <button onClick={onExtract} disabled={busy}>
           <Download size={14} /> Extract just this
+        </button>
+        <button onClick={onVpk} disabled={busy} title="This model and every file it uses, in a VPK">
+          <PackagePlus size={14} /> To VPK…
         </button>
       </div>
       {uniq.length > 0 && (

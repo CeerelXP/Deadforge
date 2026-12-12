@@ -1,0 +1,44 @@
+// "Extract to VPK": put files of the opened mod (your changes included) in a VPK of their own.
+import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import { fmtSize } from "../components/fileTypes";
+import { toast } from "./toast";
+
+export type VpkOut = { path: string; files: number; bytes: number };
+export const safeName = (s: string) => s.replace(/[\\/:*?"<>|]+/g, "_").trim() || "files";
+const said = (r: VpkOut) => `${r.files.toLocaleString()} file${r.files === 1 ? "" : "s"} (${fmtSize(r.bytes)}) in ${r.path}`;
+
+/** Ask for a name and write a VPK with `run`. */
+export async function toVpk(name: string, run: (output: string) => Promise<VpkOut>): Promise<string | null> {
+  const output = await save({ title: "Extract to VPK", defaultPath: `${safeName(name)}_dir.vpk`, filters: [{ name: "VPK", extensions: ["vpk"] }] });
+  if (!output) return null;
+  toast("Writing the VPK…");
+  try {
+    const text = "Extracted " + said(await run(output));
+    toast(text);
+    return text;
+  } catch (e) {
+    toast(`Could not extract: ${e}`);
+    return null;
+  }
+}
+/** Files and whole folders of the opened mod. */
+export const filesToVpk = (name: string, what: { paths?: string[]; folders?: string[]; game?: boolean }) =>
+  toVpk(name, (output) => invoke<VpkOut>("extract_vpk", { paths: what.paths ?? [], folders: what.folders ?? [], game: what.game ?? false, output }));
+/** Game models and everything they use. */
+export const modelsToVpk = (name: string, paths: string[]) => toVpk(name, (output) => invoke<VpkOut>("extractor_vpk", { paths, output }));
+
+/** Ask for a folder and put things in it with `run`, which returns what to say. */
+export async function toFolder(run: (dir: string) => Promise<string>): Promise<string | null> {
+  const dir = await open({ directory: true, multiple: false, title: "Where to extract to" });
+  if (typeof dir !== "string") return null;
+  toast("Extracting…");
+  try {
+    const text = await run(dir);
+    toast(text);
+    return text;
+  } catch (e) {
+    toast(`Could not extract: ${e}`);
+    return null;
+  }
+}

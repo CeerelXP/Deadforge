@@ -1,0 +1,70 @@
+import { invoke } from "@tauri-apps/api/core";
+import { ChevronDown, ExternalLink, FolderOpen, PackagePlus, Redo2, ShoppingBag, Undo2 } from "lucide-react";
+import { recentVpks, type Opened } from "../pages/Browser";
+import { openMenu, type MenuItem } from "./ContextMenu";
+import { filesToVpk } from "../lib/extract";
+import { useEditState } from "../lib/edits";
+import { useUndoPeek } from "../lib/undo";
+import { toast } from "../lib/toast";
+
+const fileName = (p: string) => p.split(/[\\/]/).pop() ?? p;
+const ask = (what: "undo" | "redo") => window.dispatchEvent(new CustomEvent("df-do", { detail: what }));
+
+export const MOD_SITES = [
+  { id: "deadlocker", name: "Deadlocker", url: "deadlocker.net" },
+  { id: "divineskins", name: "Divine Skins", url: "divineskins.gg" },
+];
+export const openSite = (id: string) => invoke("open_link", { which: id }).catch((e) => toast(String(e)));
+
+/** At the bottom of the sidebar, so on every page: open a VPK, undo, extract, find mods. */
+export default function SideTools({ opened, epoch, openVpk }: { opened: Opened | null; epoch: number; openVpk: (path?: string) => void }) {
+  const st = useEditState(epoch);
+  const next = useUndoPeek();
+  const base = opened ? fileName(opened.path).replace(/(_dir)?\.vpk$/i, "") : "mod";
+  const recent = recentVpks().filter((r) => r.path !== opened?.path);
+  const opens = (): MenuItem[] => [
+    { label: "Open a VPK…", icon: FolderOpen, keys: "Ctrl+O", run: () => openVpk() },
+    ...(recent.length ? (["line", { title: "Opened before" }] as MenuItem[]) : []),
+    ...recent.slice(0, 6).map((r) => ({ label: r.path.split(/[\\/]/).slice(-2).join(" / "), run: () => openVpk(r.path) })),
+  ];
+  const outs = (): MenuItem[] => [
+    { title: "Extract to VPK" },
+    { label: "The whole mod, with your changes", icon: PackagePlus, run: () => void filesToVpk(base, { folders: [""] }) },
+    {
+      label: st?.edits ? "Only what you changed" : "Only what you changed (nothing yet)",
+      icon: PackagePlus,
+      off: !st?.edits,
+      run: () =>
+        void invoke<string[]>("edited_paths")
+          .then((paths) => filesToVpk(`${base}_changes`, { paths }))
+          .catch((e) => toast(String(e))),
+    },
+  ];
+  const sites: MenuItem[] = [{ title: "Looking for mods?" }, ...MOD_SITES.map((s) => ({ label: `${s.name} (${s.url})`, icon: ExternalLink, run: () => void openSite(s.id) }))];
+  return (
+    <div className="side-tools">
+      <div className="side-open">
+        <button className={opened ? "" : "primary"} onClick={() => openVpk()} title="Open a VPK (Ctrl+O)">
+          <FolderOpen size={14} /> <span>Open VPK…</span>
+        </button>
+        <button className="side-more" onClick={(e) => openMenu(e, opens())} title="VPKs opened before" aria-label="VPKs opened before">
+          <ChevronDown size={14} />
+        </button>
+      </div>
+      <button disabled={!opened} onClick={(e) => openMenu(e, outs())} title={opened ? "Save the mod, or only your changes, as a VPK" : "Open a VPK first"}>
+        <PackagePlus size={14} /> <span>Extract to VPK…</span>
+      </button>
+      <div className="side-undo">
+        <button disabled={!next.undo && !st?.undo} onClick={() => ask("undo")} title="Undo (Ctrl+Z)">
+          <Undo2 size={14} /> <span>Undo</span>
+        </button>
+        <button disabled={!next.redo} onClick={() => ask("redo")} title="Redo (Ctrl+Y)">
+          <Redo2 size={14} /> <span>Redo</span>
+        </button>
+      </div>
+      <button className="side-mods" onClick={(e) => openMenu(e, sites)} title="Sites with mods to download">
+        <ShoppingBag size={14} /> <span>Looking for mods?</span>
+      </button>
+    </div>
+  );
+}

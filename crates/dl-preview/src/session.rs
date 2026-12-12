@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use morphic::model::{
     decode_nm_clip, decode_nm_skeleton, nm_clip_to_clip, Clip, Model, NmSkeleton, Skeleton,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{glb_from_model, model_stats, FileResolver, ModelStats, PreviewError};
 
@@ -25,14 +25,14 @@ pub trait ResourceSource: FileResolver {
     fn contains(&self, path: &str) -> bool;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipKind {
     Embedded,
     Loose,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClipInfo {
     /// Stable id for this session; pass it to [`ModelSession::clip_glb`].
     pub index: usize,
@@ -47,7 +47,7 @@ pub struct ClipInfo {
     pub additive: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextureRef {
     /// Shader slot, e.g. `g_tColor`.
     pub slot: String,
@@ -58,7 +58,7 @@ pub struct TextureRef {
     pub found: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaterialInfo {
     pub path: String,
     pub file: String,
@@ -71,7 +71,7 @@ pub struct MaterialInfo {
 }
 
 /// Everything the viewer window needs to draw its side panels.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub stats: ModelStats,
     pub clips: Vec<ClipInfo>,

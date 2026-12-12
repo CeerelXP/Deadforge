@@ -3,7 +3,12 @@
 
 use std::sync::{Arc, Mutex};
 
+mod cache;
 mod extra;
+
+mod packing;
+mod phys_add;
+mod physics;
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use dl_preview::ModelSession;
@@ -22,7 +27,7 @@ struct AppState {
     /// The opened (mod) VPK with the game VPK underneath it, if one was found.
     vpk: Mutex<Option<Arc<Layers>>>,
     /// The model currently open in the viewer window.
-    session: Mutex<Option<Arc<ModelSession>>>,
+    session: Mutex<Option<Arc<Prepared>>>,
     /// Models built ahead of time (or shown before), so the viewer opens them at once.
     preview_cache: Mutex<Vec<(String, Arc<Prepared>)>>,
     /// Models being built right now (so two asks don't build one twice).
@@ -63,8 +68,12 @@ struct AppState {
     placed_clips: Mutex<std::collections::BTreeMap<String, (String, String, String)>>,
     /// Replaced models: target `.vmdl_c` path -> the new model and the files it brings along.
     model_edits: Mutex<std::collections::BTreeMap<String, ModelEdit>>,
+    /// Models with tuned physics: `.vmdl_c` path -> the rebuilt model and its settings.
+    phys_edits: Mutex<std::collections::BTreeMap<String, physics::PhysEdit>>,
     /// Undo history, unsaved-changes flag and the extractor's game VPK.
     history: extra::History,
+    /// Pictures and models of the game kept on disk, when the user wants that.
+    cache: Arc<cache::Cache>,
 }
 
 #[derive(Clone)]
@@ -172,7 +181,7 @@ impl dl_preview::ResourceSource for VpkResolver {
     }
 }
 
-fn open_session(state: &State<AppState>) -> Result<Arc<ModelSession>, String> {
+fn open_session(state: &State<AppState>) -> Result<Arc<Prepared>, String> {
     state.session.lock().unwrap().clone().ok_or_else(|| "no model open".to_string())
 }
 
@@ -308,16 +317,23 @@ struct TexturePreview {
 fn preview_texture(
     path: String,
     max_dim: Option<u32>,
+    opaque: Option<bool>,
     state: State<AppState>,
 ) -> Result<TexturePreview, String> {
     let vpk = open_archive(&state)?;
+    if max_dim.is_some_and(|m| m <= 256) && opaque.unwrap_or(false) == cache::opaque(&path) {
+        if let Some((m, data_url)) = state.cache.picture(&path, &vpk, &|p| edited(&state, p)) {
+            return Ok(TexturePreview { width: m.0, height: m.1, source_width: m.2, source_height: m.3, data_url, sheet: m.4 });
+        }
+    }
     let mut bytes = read_edited(&vpk, &path, &state)?;
     // A material (a ground decal's): show its color texture.
     if path.ends_with(".vmat_c") {
         let tex = material_color_texture(&bytes).ok_or_else(|| format!("{path}: no color texture in this material"))?;
         bytes = read_edited(&vpk, &tex, &state).map_err(|e| format!("{tex}: {e}"))?;
     }
-    let p = dl_preview::texture_to_png(&bytes, max_dim.unwrap_or(2048))
+    let png = if opaque == Some(true) { dl_preview::texture_to_png_opaque } else { dl_preview::texture_to_png };
+    let p = png(&bytes, max_dim.unwrap_or(2048))
         .map_err(|e| format!("{path}: {e} ({} bytes)", bytes.len()))?;
     Ok(TexturePreview {
         width: p.width,
@@ -510,9 +526,33 @@ fn texture_revert(app: tauri::AppHandle, paths: Option<Vec<String>>, state: Stat
 
 /// A model decoded and drawn ahead of time.
 struct Prepared {
-    session: Arc<ModelSession>,
+    path: String,
+    /// Opened when an animation is asked for, if the rest came from the disk cache.
+    session: std::sync::OnceLock<Arc<ModelSession>>,
     summary: dl_preview::SessionSummary,
     glb: Vec<u8>,
+}
+
+impl Prepared {
+    fn session(&self, state: &State<AppState>) -> Result<Arc<ModelSession>, String> {
+        if let Some(s) = self.session.get() {
+            return Ok(s.clone());
+        }
+        let vpk = open_archive(state)?;
+        let bytes = read_edited(&vpk, &self.path, state)?;
+        let s = ModelSession::open(&bytes, &self.path, &resolver(vpk, state)).map_err(|e| e.to_string())?;
+        Ok(self.session.get_or_init(|| Arc::new(s)).clone())
+    }
+}
+
+/// Whether the user changed this file (or, for a folder listed as `L:dir|suffix`, one in it).
+fn edited(state: &State<AppState>, path: &str) -> bool {
+    let models = state.model_edits.lock().unwrap();
+    let clips = state.clip_edits.lock().unwrap();
+    if let Some((dir, _)) = path.strip_prefix("L:").and_then(|p| p.split_once('|')) {
+        return clips.keys().chain(models.values().flat_map(|e| e.files.keys())).any(|k| k.starts_with(dir));
+    }
+    clips.contains_key(path) || state.tex_edits.lock().unwrap().contains_key(path) || models.values().any(|e| e.files.contains_key(path))
 }
 
 const PREVIEW_CACHE: usize = 4;
@@ -532,12 +572,17 @@ fn prepare(state: &State<AppState>, path: &str) -> Result<Arc<Prepared>, String>
         return Ok(p);
     }
     let vpk = open_archive(state)?;
-    let bytes = read_edited(&vpk, path, state)?;
-    let src = resolver(vpk, state);
-    let session = ModelSession::open(&bytes, path, &src).map_err(|e| e.to_string())?;
-    let summary = session.summary(&src);
-    let glb = session.glb(&src, 1024).map_err(|e| e.to_string())?;
-    let p = Arc::new(Prepared { session: Arc::new(session), summary, glb });
+    let kept = state.cache.model(path, &vpk, &|p| edited(state, p));
+    let p = Arc::new(if let Some((summary, glb)) = kept {
+        Prepared { path: path.to_string(), session: Default::default(), summary, glb }
+    } else {
+        let bytes = read_edited(&vpk, path, state)?;
+        let src = resolver(vpk, state);
+        let session = ModelSession::open(&bytes, path, &src).map_err(|e| e.to_string())?;
+        let summary = session.summary(&src);
+        let glb = session.glb(&src, 1024).map_err(|e| e.to_string())?;
+        Prepared { path: path.to_string(), session: Arc::new(session).into(), summary, glb }
+    });
     let mut c = state.preview_cache.lock().unwrap();
     c.retain(|(k, _)| k != path);
     c.push((path.to_string(), p.clone()));
@@ -643,7 +688,7 @@ fn model_open(path: String, state: State<AppState>) -> Result<dl_preview::Sessio
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let p = prepare(&state, &path)?;
-    *state.session.lock().unwrap() = Some(p.session.clone());
+    *state.session.lock().unwrap() = Some(p.clone());
     Ok(p.summary.clone())
 }
 
@@ -659,7 +704,7 @@ fn model_glb(state: State<AppState>) -> Result<tauri::ipc::Response, String> {
 /// then a skeleton-only `.glb` holding just that animation.
 #[tauri::command(async)]
 fn model_clip_glb(index: usize, state: State<AppState>) -> Result<tauri::ipc::Response, String> {
-    let (vpk, session) = (open_archive(&state)?, open_session(&state)?);
+    let (vpk, session) = (open_archive(&state)?, open_session(&state)?.session(&state)?);
     let clip = session.clip_glb(index, &resolver(vpk, &state)).map_err(|e| e.to_string())?;
     let json = serde_json::to_vec(&clip.info).map_err(|e| e.to_string())?;
     let mut out = Vec::with_capacity(4 + json.len() + clip.glb.len());
@@ -770,6 +815,7 @@ fn open_vpk(
     state.clip_templates.lock().unwrap().clear();
     state.placed_clips.lock().unwrap().clear();
     state.model_edits.lock().unwrap().clear();
+    state.phys_edits.lock().unwrap().clear();
     extra::clear_history(&state);
     Ok(result)
 }
@@ -1187,6 +1233,10 @@ fn all_edits(state: &State<AppState>) -> std::collections::BTreeMap<String, Vec<
     for (path, b) in state.clip_edits.lock().unwrap().iter() {
         edits.insert(path.clone(), b.clone());
     }
+    // Tuned physics is written on top of the model (a replaced one included).
+    for (path, e) in state.phys_edits.lock().unwrap().iter() {
+        edits.insert(path.clone(), e.bytes.clone());
+    }
     edits
 }
 
@@ -1206,6 +1256,12 @@ fn write_pack(out: &std::path::Path, layers: &Layers, edits: std::collections::B
     }
     let edited = edits.len();
     files.extend(edits);
+    // Physics written by an older version the game can't load: repaired on the way out.
+    for (_, b) in files.iter_mut().filter(|(p, _)| p.ends_with(".vmdl_c")) {
+        if let Some(h) = phys_add::heal(b) {
+            *b = h;
+        }
+    }
     let count = files.len();
     let name = out.file_name().and_then(|n| n.to_str()).ok_or("bad file name")?;
     let tmp = out.with_file_name(format!("{}.writing_dir.vpk", name.trim_end_matches("_dir.vpk")));
@@ -1456,6 +1512,16 @@ enum RecolorArg {
         #[serde(rename = "keepBrightness")]
         keep_brightness: bool,
     },
+    /// Map every color onto a palette by how hot or cold it is.
+    Palette {
+        colors: Vec<[u8; 3]>,
+        /// "bright" or "warm".
+        by: String,
+        lo: f64,
+        hi: f64,
+        #[serde(rename = "keepBrightness")]
+        keep_brightness: bool,
+    },
 }
 
 #[derive(serde::Deserialize)]
@@ -1474,6 +1540,7 @@ impl RecolorArg {
                 let (_, _, v) = dl_vfx::rgb_to_hsv(rgb);
                 dl_vfx::hsv_to_rgb(ph, ps, if *keep_brightness { v } else { pv })
             }
+            RecolorArg::Palette { colors, by, lo, hi, keep_brightness } => dl_vfx::palette_rgb(rgb, colors, by == "warm", *lo, *hi, *keep_brightness),
         }
     }
 }
@@ -1508,6 +1575,52 @@ fn vfx_apply(paths: Vec<String>, recolor: RecolorArg, state: State<AppState>) ->
                     edits.remove(&path);
                 }
                 out.push(VfxApplied { path, changed: p.changed, skipped: p.skipped, error: None, hidden: false });
+            }
+            Err(e) => out.push(VfxApplied { path, changed: 0, skipped: 0, error: Some(e), hidden: false }),
+        }
+    }
+    Ok(out)
+}
+
+/// The game's own "color over life" operator, copied from one of its effects (found once).
+fn heat_template(layers: &Layers) -> Result<&'static dl_vfx::heat::Template, String> {
+    static T: std::sync::OnceLock<dl_vfx::heat::Template> = std::sync::OnceLock::new();
+    if let Some(t) = T.get() {
+        return Ok(t);
+    }
+    let base = layers.base().ok_or("link the game's VPK first (the colors are copied from the game's own effects)")?;
+    let known = "particles/abilities/abrams/abrams_anim_leap_inair_sphere.vpcf_c";
+    let mut found = base.entries().iter().find(|e| e.path == known).and_then(|e| base.read(e).ok()).and_then(|b| dl_vfx::heat::Template::from_file(&b));
+    if found.is_none() {
+        for e in base.entries().iter().filter(|e| e.path.starts_with("particles/abilities/") && e.path.ends_with(".vpcf_c")).take(3000) {
+            if let Some(t) = base.read(e).ok().and_then(|b| dl_vfx::heat::Template::from_file(&b)) {
+                found = Some(t);
+                break;
+            }
+        }
+    }
+    let t = found.ok_or("could not find the game's color-over-life operator to copy")?;
+    Ok(T.get_or_init(|| t))
+}
+
+/// Give these particle files a color that changes over each particle's life ("temperature":
+/// white-hot, yellow, orange, red...). Builds on a recolor already saved for the file.
+#[tauri::command(async)]
+fn vfx_heat(paths: Vec<String>, stops: Vec<dl_vfx::heat::Stop>, state: State<AppState>) -> Result<Vec<VfxApplied>, String> {
+    let layers = open_archive(&state)?;
+    let tpl = heat_template(&layers)?;
+    let mut out = Vec::new();
+    for path in paths {
+        let current = state.vfx_edits.lock().unwrap().get(&path).filter(|e| !e.hidden).map(|e| e.bytes.clone());
+        let res = match current {
+            Some(b) => Ok(b),
+            None => layers.read(&path).map_err(|e| e.to_string()),
+        }
+        .and_then(|b| dl_vfx::heat::heat_vpcf(&b, &stops, tpl));
+        match res {
+            Ok((bytes, _)) => {
+                state.vfx_edits.lock().unwrap().insert(path.clone(), VfxEdit { bytes, changed: stops.len(), skipped: 0, hidden: false });
+                out.push(VfxApplied { path, changed: stops.len(), skipped: 0, error: None, hidden: false });
             }
             Err(e) => out.push(VfxApplied { path, changed: 0, skipped: 0, error: Some(e), hidden: false }),
         }
@@ -2371,6 +2484,8 @@ fn model_replace(app: tauri::AppHandle, target: String, source: String, model: O
     let missing: Vec<String> = g.missing.into_iter().filter(|p| !vpk.contains(p)).collect();
     let edit = ModelEdit { source: source.clone(), model, files: g.files, missing };
     let info = model_info(&target, &edit);
+    // Physics tuned on the old model does not fit the new one.
+    state.phys_edits.lock().unwrap().remove(&target);
     state.model_edits.lock().unwrap().insert(target, edit);
     state.preview_cache.lock().unwrap().clear();
     let _ = app.emit_to("viewer", "textures-changed", ());
@@ -2475,6 +2590,24 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            cache::cache_info,
+            cache::cache_start,
+            cache::cache_stop,
+            cache::cache_delete,
+            cache::cache_folder,
+            cache::cache_model_next,
+            cache::cache_model_put,
+            cache::model_thumb_kept,
+            physics::phys_read,
+            physics::phys_preview,
+            physics::phys_bones,
+            physics::phys_models,
+            physics::phys_apply,
+            physics::phys_revert,
+            physics::phys_edits,
+            vfx_heat,
+            physics::phys_clips,
+            physics::phys_clip_glb,
             library_scan,
             library_toggle,
             start_game,
@@ -2560,7 +2693,21 @@ fn main() {
             extra::image_list,
             extra::extractor_open,
             extra::extractor_models,
-            extra::extractor_export
+            extra::extractor_export,
+            packing::image_png,
+            packing::image_save,
+            packing::images_save,
+            packing::extract_vpk,
+            packing::extract_folder,
+            packing::edited_paths,
+            packing::library_extract,
+            packing::library_vpk,
+            packing::library_reveal,
+            packing::open_link,
+            packing::extractor_vpk,
+            packing::model_thumb_glb,
+            packing::dir_samples,
+            extra::redo
         ])
         .on_window_event(|window, event| {
             // Closing the viewer only hides it: the next model opens without a new window.

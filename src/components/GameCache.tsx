@@ -1,0 +1,166 @@
+import { useState } from "react";
+import { open } from "@tauri-apps/plugin-dialog";
+import { FolderOpen, Images, Rocket, X, Zap } from "lucide-react";
+import { deleteCache, moveCache, NEEDS, size, startCache, stopCache, useCache, type CacheInfo } from "../lib/gameCache";
+
+const percent = (i: CacheInfo) => (i.total ? Math.min(100, Math.floor((i.done / i.total) * 100)) : 0);
+/** Some room has to stay on the drive. */
+const fits = (i: CacheInfo, k: "pictures" | "all") => i.free == null || i.free + i.bytes > NEEDS[k].bytes + 1e9;
+
+function Choices({ info, pick }: { info: CacheInfo; pick: (k: "pictures" | "all") => void }) {
+  const one = (k: "pictures" | "all", Icon: typeof Zap, title: string, text: string) => (
+    <button className={"welcome-choice" + (k === "all" ? " primary-choice" : "")} disabled={!fits(info, k)} onClick={() => pick(k)}>
+      <Icon size={20} />
+      <b>{title}</b>
+      <span>{text}</span>
+      <span className="gc-need">{fits(info, k) ? `${size(NEEDS[k].bytes)} · about ${NEEDS[k].minutes}` : `Needs ${size(NEEDS[k].bytes)}, not enough space`}</span>
+    </button>
+  );
+  return (
+    <div className="welcome-choices">
+      {one("all", Zap, "Everything", "Pictures of every file, and every 3D model ready to open")}
+      {one("pictures", Images, "Only pictures", "Pictures of every texture, icon and model")}
+    </div>
+  );
+}
+
+function Where({ info }: { info: CacheInfo }) {
+  const change = async () => {
+    const d = await open({ directory: true, title: "Where to keep the preloaded game files" });
+    if (typeof d === "string") await moveCache(d);
+  };
+  return (
+    <p className="gc-where muted small">
+      {info.free != null && <b>{size(info.free)} free in</b>}
+      <span title={info.folder}>{info.folder}</span>
+      <button className="small-btn ghost" onClick={() => void change()}>
+        <FolderOpen size={13} /> Change folder…
+      </button>
+    </p>
+  );
+}
+
+/** Asked once, on the first start: preload the game? */
+export function CacheAsk() {
+  const info = useCache();
+  if (!info) return null;
+  return (
+    <div className="welcome gc-ask" role="dialog" aria-label="Preload the game">
+      <div className="welcome-card">
+        <Rocket size={34} className="gc-icon" />
+        <h1>Make everything load instantly?</h1>
+        <p className="muted">Deadforge can prepare the game's files once and keep them on this computer. It works in the background, so you can start right away.</p>
+        <Choices info={info} pick={(k) => void startCache(k)} />
+        <Where info={info} />
+        <button className="ghost" onClick={() => void startCache("off")}>
+          Not now
+        </button>
+        <p className="muted small">You can change this later in Settings.</p>
+      </div>
+    </div>
+  );
+}
+
+/** In the sidebar while it works. */
+export function CacheStatus({ onClick }: { onClick: () => void }) {
+  const info = useCache();
+  if (!info?.running || info.done >= info.total) return null;
+  const p = percent(info);
+  return (
+    <button className="gc-status" onClick={onClick} title={`Preloading the game: ${info.done.toLocaleString()} of ${info.total.toLocaleString()}. Click for settings.`}>
+      <span className="gc-label">
+        <span>Preloading game</span> <b>{p}%</b>
+      </span>
+      <span className="gc-bar">
+        <i style={{ width: `${p}%` }} />
+      </span>
+    </button>
+  );
+}
+
+/** The card in Settings. */
+export function CacheSettings() {
+  const info = useCache();
+  const [sure, setSure] = useState(false);
+  const [busy, setBusy] = useState(false);
+  if (!info) return null;
+  const wait = (f: () => Promise<void>) => {
+    setBusy(true);
+    setSure(false);
+    void f().finally(() => setBusy(false));
+  };
+  const on = info.mode === "all" || info.mode === "pictures";
+  const left = info.total > 0 && info.done < info.total;
+  return (
+    <section className="set-card" id="game-cache">
+      <h2>Instant loading</h2>
+      {!info.game ? (
+        <p className="muted">Deadlock was not found on this computer, so there is nothing to preload.</p>
+      ) : !on ? (
+        <>
+          <p className="muted">Prepare the game's files once and keep them on this computer, so pictures and models show at once.</p>
+          <Choices info={info} pick={(k) => wait(() => startCache(k))} />
+          <Where info={info} />
+        </>
+      ) : (
+        <>
+          <div className="set-row">
+            <div className="set-text">
+              <b>{info.running ? `Preloading the game: ${percent(info)}%` : info.error ? "Stopped" : left ? "Paused" : info.mode === "all" ? "Everything is preloaded" : "Pictures are preloaded"}</b>
+              <span>
+                {info.error ?? (info.running || left ? `${info.done.toLocaleString()} of ${info.total.toLocaleString()} done · ` : "Takes ") + size(info.bytes)}
+              </span>
+            </div>
+            {info.running ? (
+              <button disabled={busy} onClick={() => wait(stopCache)}>
+                Pause
+              </button>
+            ) : (
+              (left || info.error) && (
+                <button className="primary" disabled={busy} onClick={() => wait(() => startCache())}>
+                  Continue
+                </button>
+              )
+            )}
+          </div>
+          {info.running && (
+            <span className="gc-bar">
+              <i style={{ width: `${percent(info)}%` }} />
+            </span>
+          )}
+          {info.mode === "pictures" && (
+            <div className="set-row">
+              <div className="set-text">
+                <b>Preload the 3D models too</b>
+                <span>{fits(info, "all") ? `Takes about ${size(NEEDS.all.bytes)} in total.` : "Not enough free space on this drive."}</span>
+              </div>
+              <button disabled={busy || info.running || !fits(info, "all")} onClick={() => wait(() => startCache("all"))}>
+                Add models
+              </button>
+            </div>
+          )}
+          <div className="set-row">
+            <div className="set-text">
+              <b>Delete the preloaded files</b>
+              <span title={info.folder}>Frees {size(info.bytes)}. Deadforge still works, files just take longer to show.</span>
+            </div>
+            {sure ? (
+              <span className="gc-sure">
+                <button className="danger-btn" disabled={busy} onClick={() => wait(deleteCache)}>
+                  Delete {size(info.bytes)}
+                </button>
+                <button aria-label="Keep them" title="Keep them" onClick={() => setSure(false)}>
+                  <X size={14} />
+                </button>
+              </span>
+            ) : (
+              <button disabled={busy} onClick={() => setSure(true)}>
+                Delete…
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}

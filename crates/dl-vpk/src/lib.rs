@@ -121,6 +121,8 @@ pub struct DirListing<'a> {
 #[derive(Debug)]
 pub struct VpkArchive {
     dir_path: PathBuf,
+    /// The dir file, kept open: it can be renamed or moved (a mod turned off) and still be read.
+    file: std::sync::Mutex<File>,
     version: u32,
     /// Where embedded data starts inside the dir file (header + tree).
     data_offset: u64,
@@ -166,6 +168,7 @@ impl VpkArchive {
 
         Ok(Self {
             dir_path,
+            file: std::sync::Mutex::new(f),
             version,
             data_offset: header_size + tree_size,
             entries,
@@ -239,11 +242,15 @@ impl VpkArchive {
         let mut out = Vec::with_capacity(entry.size() as usize);
         out.extend_from_slice(&entry.preload);
         if entry.length > 0 {
-            let (path, base) = if entry.archive_index == EMBEDDED_ARCHIVE {
-                (self.dir_path.clone(), self.data_offset)
-            } else {
-                (self.archive_path(entry.archive_index)?, 0)
-            };
+            if entry.archive_index == EMBEDDED_ARCHIVE {
+                let mut f = self.file.lock().unwrap_or_else(|e| e.into_inner());
+                f.seek(SeekFrom::Start(self.data_offset + entry.offset as u64))?;
+                let start = out.len();
+                out.resize(start + entry.length as usize, 0);
+                read_exact_or_truncated(&mut *f, &mut out[start..])?;
+                return Ok(out);
+            }
+            let path = self.archive_path(entry.archive_index)?;
             let mut f = File::open(&path).map_err(|e| {
                 if e.kind() == io::ErrorKind::NotFound {
                     VpkError::MissingArchive(path.clone())
@@ -251,7 +258,7 @@ impl VpkArchive {
                     VpkError::Io(e)
                 }
             })?;
-            f.seek(SeekFrom::Start(base + entry.offset as u64))?;
+            f.seek(SeekFrom::Start(entry.offset as u64))?;
             let start = out.len();
             out.resize(start + entry.length as usize, 0);
             read_exact_or_truncated(&mut f, &mut out[start..])?;
@@ -729,6 +736,25 @@ mod tests {
             let e = v.get(p).unwrap_or_else(|| panic!("missing {p}"));
             assert_eq!(v.read_verified(e).unwrap(), d, "{p}");
         }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn open_file_survives_being_moved_and_replaced() {
+        let dir = std::env::temp_dir().join(format!("dl-vpk-move-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("pak01_dir.vpk"), dir.join("pak02_dir.vpk"), dir.join("new_dir.vpk"));
+        write_vpk(&a, &[("x/a.txt".into(), b"one".to_vec())]).unwrap();
+        let v = VpkArchive::open(&a).unwrap();
+        std::fs::rename(&a, &b).unwrap();
+        assert_eq!(v.read(v.get("x/a.txt").unwrap()).unwrap(), b"one");
+        // Packing over the opened file still works.
+        write_vpk(&c, &[("x/a.txt".into(), b"two".to_vec())]).unwrap();
+        std::fs::rename(&c, &b).unwrap();
+        assert_eq!(v.read(v.get("x/a.txt").unwrap()).unwrap(), b"one");
+        let n = VpkArchive::open(&b).unwrap();
+        assert_eq!(n.read(n.get("x/a.txt").unwrap()).unwrap(), b"two");
+        drop((v, n));
         std::fs::remove_dir_all(dir).ok();
     }
 

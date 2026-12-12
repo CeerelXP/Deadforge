@@ -5,7 +5,7 @@
 //! a preview that draws the whole texture shows a grid of tiny pictures instead.
 
 /// One sequence of a sprite sheet: its frames as `[u0, v0, u1, v1]` (0..1).
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SheetSequence {
     pub fps: f32,
     pub frames: Vec<[f32; 4]>,

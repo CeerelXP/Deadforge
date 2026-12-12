@@ -7,6 +7,7 @@ use std::fmt;
 use std::io::Cursor;
 
 mod alpha_patch;
+pub mod glb_pack;
 mod session;
 mod sheet;
 mod texture_fix;
@@ -53,6 +54,64 @@ pub struct PngPreview {
 /// Decode a `.vtex_c` (top mip) to PNG bytes. Textures larger than `max_dim`
 /// on either side are downscaled so the preview stays fast.
 pub fn texture_to_png(vtex_c: &[u8], max_dim: u32) -> Result<PngPreview, PreviewError> {
+    texture_png(vtex_c, max_dim, false)
+}
+
+/// The same without its transparency: in model textures that channel is often a mask for
+/// something else, and the picture would look empty.
+pub fn texture_to_png_opaque(vtex_c: &[u8], max_dim: u32) -> Result<PngPreview, PreviewError> {
+    texture_png(vtex_c, max_dim, true)
+}
+
+fn texture_png(vtex_c: &[u8], max_dim: u32, opaque: bool) -> Result<PngPreview, PreviewError> {
+    let (out, sw, sh) = texture_pixels(vtex_c, max_dim, opaque)?;
+    let (width, height) = out.dimensions();
+    let mut png = Vec::new();
+    out.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .map_err(|e| PreviewError::Png(e.to_string()))?;
+    Ok(PngPreview { width, height, source_width: sw, source_height: sh, png })
+}
+
+/// A small picture to keep on disk: `png` holds a JPEG when nothing in it is see-through
+/// (the returned flag says which).
+pub fn texture_small(vtex_c: &[u8], max_dim: u32, opaque: bool) -> Result<(PngPreview, bool), PreviewError> {
+    // The texture carries smaller copies of itself, which are much faster to read. One at least
+    // twice as big as asked: in the smallest ones the color under see-through parts spreads out.
+    let quick = || {
+        let info = morphic::inspect(vtex_c).ok()?;
+        let (w, h) = (u32::from(info.actual_width), u32::from(info.actual_height));
+        let mip = (1..info.mip_count).take_while(|m| w.max(h) >> m >= max_dim * 2).last()?;
+        let opts = morphic::DecodeOptions { mip, ..morphic::DecodeOptions::default() };
+        let img = match decode_unpacked(vtex_c, mip) {
+            Some(i) => i,
+            None if texture_fix::holds_raw_mips(vtex_c, &info) => {
+                let (w, h) = info.actual_mip_dims(mip);
+                morphic::crop_to_actual(&morphic::decode_at(vtex_c, &opts).ok()?, w, h)
+            }
+            None => return None,
+        };
+        Some((sized(&img, max_dim, opaque).ok()?, w, h))
+    };
+    let (out, source_width, source_height) = match quick() {
+        Some(x) => x,
+        None => texture_pixels(vtex_c, max_dim, opaque)?,
+    };
+    let (width, height) = out.dimensions();
+    let (png, jpeg) = glb_pack::smaller(&out, None, 88).ok_or_else(|| PreviewError::Png("cannot write the picture".into()))?;
+    Ok((PngPreview { width, height, source_width, source_height, png }, jpeg))
+}
+
+/// How far two pictures (PNG or JPEG) are apart, 0 to 255 on average. For tests.
+pub fn picture_difference(a: &[u8], b: &[u8]) -> Option<f32> {
+    let a = image::load_from_memory(a).ok()?.to_rgba8();
+    let b = image::load_from_memory(b).ok()?.to_rgba8();
+    let a = if a.dimensions() == b.dimensions() { a } else { image::imageops::resize(&a, b.width(), b.height(), FilterType::Triangle) };
+    let sum: u64 = a.as_raw().iter().zip(b.as_raw()).map(|(x, y)| u64::from(x.abs_diff(*y))).sum();
+    Some(sum as f32 / a.as_raw().len() as f32)
+}
+
+/// The pixels, at most `max_dim` on the long side, and the size they had.
+fn texture_pixels(vtex_c: &[u8], max_dim: u32, opaque: bool) -> Result<(RgbaImage, u32, u32), PreviewError> {
     let img = match morphic::decode(vtex_c) {
         Ok(decoded) => {
             let info = morphic::inspect(vtex_c).map_err(|e| PreviewError::Decode(e.to_string()))?;
@@ -81,7 +140,11 @@ pub fn texture_to_png(vtex_c: &[u8], max_dim: u32) -> Result<PngPreview, Preview
             },
         },
     };
+    Ok((sized(&img, max_dim, opaque)?, img.width, img.height))
+}
 
+/// 8-bit pixels of a decoded texture, at most `max_dim` on the long side.
+fn sized(img: &morphic::Image, max_dim: u32, opaque: bool) -> Result<RgbaImage, PreviewError> {
     let rgba: Vec<u8> = match &img.data {
         ImageData::Rgba8(px) => px.clone(),
         // HDR: clamp and gamma-encode colour so it is viewable; alpha stays linear.
@@ -96,6 +159,7 @@ pub fn texture_to_png(vtex_c: &[u8], max_dim: u32) -> Result<PngPreview, Preview
             .collect(),
     };
 
+    let rgba = if opaque { rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2], 255]).collect() } else { rgba };
     let (sw, sh) = (img.width, img.height);
     let mut out = RgbaImage::from_raw(sw, sh, rgba)
         .ok_or_else(|| PreviewError::Decode("pixel buffer size mismatch".into()))?;
@@ -107,15 +171,10 @@ pub fn texture_to_png(vtex_c: &[u8], max_dim: u32) -> Result<PngPreview, Preview
         out = image::imageops::resize(&out, nw, nh, FilterType::Triangle);
     }
 
-    let (width, height) = out.dimensions();
-    let mut png = Vec::new();
-    out.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
-        .map_err(|e| PreviewError::Png(e.to_string()))?;
-
-    Ok(PngPreview { width, height, source_width: sw, source_height: sh, png })
+    Ok(out)
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ModelStats {
     pub vertices: usize,
     pub triangles: usize,

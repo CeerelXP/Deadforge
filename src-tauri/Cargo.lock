@@ -586,7 +586,7 @@ dependencies = [
 
 [[package]]
 name = "deadlock-tool"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "crc32fast",
@@ -594,6 +594,7 @@ dependencies = [
  "dl-vfx",
  "dl-voice",
  "dl-vpk",
+ "morphic",
  "serde",
  "serde_json",
  "tauri",
@@ -688,18 +689,19 @@ dependencies = [
 
 [[package]]
 name = "dl-preview"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "half",
  "image",
  "lz4_flex",
  "morphic",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
 name = "dl-vfx"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "morphic",
  "serde",
@@ -708,7 +710,7 @@ dependencies = [
 
 [[package]]
 name = "dl-voice"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dl-vpk",
  "morphic",
@@ -717,7 +719,7 @@ dependencies = [
 
 [[package]]
 name = "dl-vpk"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "dlopen2"

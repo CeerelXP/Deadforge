@@ -366,7 +366,7 @@ export default function EffectPreview({ path, recolor, width, height, compare = 
           yaw: camera.current.yaw,
           pitch: camera.current.pitch,
           extent: extent.current,
-          recolor: (c) => applyRecolor(c, live.current.recolor),
+          recolor: (c, age01) => applyRecolor(c, live.current.recolor, age01),
         });
       } catch (e) {
         console.warn("GPU preview failed, using the 2D one:", e);
@@ -485,7 +485,7 @@ export default function EffectPreview({ path, recolor, width, height, compare = 
       const ob = (l: Layer) => l.sim.cfg.render.overbright({ age01: 0, age: 0, num01: 0, t: l.sim.t, rnd: 0.5 } as Ctx);
       const color = (lk: Look, lit = 1): Rgb => {
         const base: Rgb = [Math.min(255, Math.round(lk.c[0] * lit)), Math.min(255, Math.round(lk.c[1] * lit)), Math.min(255, Math.round(lk.c[2] * lit))];
-        return recolored ? applyRecolor(base, live.current.recolor) : base;
+        return recolored ? applyRecolor(base, live.current.recolor, lk.age01) : base;
       };
 
       const drawLayer = (layer: Layer) => {
